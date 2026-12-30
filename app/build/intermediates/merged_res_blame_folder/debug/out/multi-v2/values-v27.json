@@ -1,0 +1,28 @@
+{
+    "logs": [
+        {
+            "outputFile": "com.doudizhu.game.app-mergeDebugResources-18:/values-v27/values-v27.xml",
+            "map": [
+                {
+                    "source": "/workspace/app/src/main/res/values-v27/themes.xml",
+                    "from": {
+                        "startLines": "5",
+                        "startColumns": "4",
+                        "startOffsets": "245",
+                        "endLines": "10",
+                        "endColumns": "12",
+                        "endOffsets": "633"
+                    },
+                    "to": {
+                        "startLines": "2",
+                        "startColumns": "4",
+                        "startOffsets": "55",
+                        "endLines": "7",
+                        "endColumns": "12",
+                        "endOffsets": "443"
+                    }
+                }
+            ]
+        }
+    ]
+}

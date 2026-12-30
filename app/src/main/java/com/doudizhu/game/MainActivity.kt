@@ -1,22 +1,43 @@
 package com.doudizhu.game
 
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import com.doudizhu.game.logic.GameEngine
 import com.doudizhu.game.logic.GameEngineCallback
+import com.doudizhu.game.logic.OnlineRole
 import com.doudizhu.game.model.Card
 import com.doudizhu.game.model.CardGroup
 import com.doudizhu.game.model.CardType
 import com.doudizhu.game.model.Difficulty
+import com.doudizhu.game.net.NetQuality
+import com.doudizhu.game.net.OnlineClient
+import com.doudizhu.game.net.OnlineHost
+import com.doudizhu.game.net.SeatState
+import com.doudizhu.game.ui.AvatarStore
 import com.doudizhu.game.ui.GameSurfaceView
 import org.json.JSONObject
 import java.io.IOException
@@ -37,6 +58,32 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
     /** 游戏绘制视图 */
     private lateinit var gameSurfaceView: GameSurfaceView
 
+    // ==================== 联机 ====================
+
+    /** 根布局：SurfaceView + 房间地址输入框（EditText 叠在画布输入框之上） */
+    private lateinit var rootLayout: FrameLayout
+    private lateinit var addressInput: EditText
+
+    /** 本机头像（启动时加载已保存头像；联机时同步给其他玩家） */
+    private var myAvatar: Bitmap? = null
+    private var myAvatarBytes: ByteArray? = null
+
+    private var onlineHost: OnlineHost? = null
+    private var onlineClient: OnlineClient? = null
+
+    /** 按全局座位保存的网络质量（房间界面显示用） */
+    private val seatQuality = Array(3) { NetQuality(-1, -1) }
+
+    /** 头像解码缓存：seat -> (内容hash, Bitmap)，避免每次房间刷新重复解码 */
+    private val avatarCache = HashMap<Int, Pair<Int, Bitmap?>>()
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** 头像选择：系统文件选择器（无需存储权限） */
+    private val avatarPicker = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri -> uri?.let { saveAvatarFromUri(it) } }
+
     // 按模式分别统计：积分 / 局数 / 胜场（普通、大师各自独立）。
     // 子桶 landlord*/farmer* 为「玩家当地主 / 当农民」的分角色胜率统计，自本次升级起累计；
     // 默认 0，因此历史存量数据（无这些字段）加载后自然为 0，向后兼容。
@@ -49,6 +96,9 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         Difficulty.NORMAL to GameStats(),
         Difficulty.MASTER to GameStats()
     )
+
+    /** 联机模式统计（独立桶，不复用 AI 难度键） */
+    private val onlineStats = GameStats()
 
     /** 统计持久化：使用 Activity 级 SharedPreferences，进程重启后仍能恢复 */
     private val statsPrefs by lazy { getPreferences(MODE_PRIVATE) }
@@ -67,6 +117,13 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             st.farmerGames = statsPrefs.getInt(statKey(mode, "fg"), 0)
             st.farmerWins = statsPrefs.getInt(statKey(mode, "fw"), 0)
         }
+        onlineStats.score = statsPrefs.getInt("online_score", 0)
+        onlineStats.games = statsPrefs.getInt("online_games", 0)
+        onlineStats.wins = statsPrefs.getInt("online_wins", 0)
+        onlineStats.landlordGames = statsPrefs.getInt("online_lg", 0)
+        onlineStats.landlordWins = statsPrefs.getInt("online_lw", 0)
+        onlineStats.farmerGames = statsPrefs.getInt("online_fg", 0)
+        onlineStats.farmerWins = statsPrefs.getInt("online_fw", 0)
     }
 
     private fun saveStats() {
@@ -80,8 +137,24 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                 putInt(statKey(mode, "fg"), st.farmerGames)
                 putInt(statKey(mode, "fw"), st.farmerWins)
             }
+            putInt("online_score", onlineStats.score)
+            putInt("online_games", onlineStats.games)
+            putInt("online_wins", onlineStats.wins)
+            putInt("online_lg", onlineStats.landlordGames)
+            putInt("online_lw", onlineStats.landlordWins)
+            putInt("online_fg", onlineStats.farmerGames)
+            putInt("online_fw", onlineStats.farmerWins)
             apply()
         }
+    }
+
+    /** 把联机统计同步给主界面按钮 */
+    private fun pushOnlineStatsToUi() {
+        gameSurfaceView.setOnlineStats(
+            onlineStats.score, onlineStats.games, onlineStats.wins,
+            onlineStats.landlordGames, onlineStats.landlordWins,
+            onlineStats.farmerGames, onlineStats.farmerWins
+        )
     }
 
     /** 大师模式 AI 策略持久化（独立文件，与普通统计无关） */
@@ -134,8 +207,9 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
     /** 组装备份 JSON（设置 + 双模式统计） */
     private fun buildBackupJson(): String {
         val root = JSONObject()
-        // schema=2 起新增 landlord*/farmer* 分角色子桶；旧 schema=1 备份不含子桶，导入时按 0 处理
-        root.put("schema", 2)
+        // schema=2 起新增 landlord*/farmer* 分角色子桶，schema=3 起新增联机统计（ONLINE）；
+        // 旧备份缺字段时按 0 处理，保持向后兼容
+        root.put("schema", 3)
         root.put("appVersion", BuildConfig.VERSION_NAME)
         root.put("exportedAt", SimpleDateFormat("yyyyMMddHHmm", Locale.getDefault()).format(Date()))
         val settings = JSONObject()
@@ -155,6 +229,16 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             o.put("fw", st.farmerWins)
             statsObj.put(mode.name, o)
         }
+        // 联机统计（沿用同一结构，键名 ONLINE；旧版本备份无此键，导入时按 0 处理）
+        val online = JSONObject()
+        online.put("score", onlineStats.score)
+        online.put("games", onlineStats.games)
+        online.put("wins", onlineStats.wins)
+        online.put("lg", onlineStats.landlordGames)
+        online.put("lw", onlineStats.landlordWins)
+        online.put("fg", onlineStats.farmerGames)
+        online.put("fw", onlineStats.farmerWins)
+        statsObj.put("ONLINE", online)
         root.put("stats", statsObj)
         return root.toString(2)
     }
@@ -162,15 +246,16 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
     /** 解析备份 JSON，校验 schema 与取值范围；失败时抛异常 */
     private data class ImportedBackup(
         val farmer: Difficulty, val hint: Difficulty, val sec: Int,
-        val stats: Map<Difficulty, GameStats>
+        val stats: Map<Difficulty, GameStats>,
+        val online: GameStats?
     )
 
     private fun parseBackupJson(text: String): ImportedBackup {
         val root = JSONObject(text)
         // 兼容：schema=1 为旧备份（仅含总胜率/总积分，无分角色子桶）；
-        // schema=2 新增 landlord*/farmer* 子桶。两者均支持导入。
+        // schema=2 新增 landlord*/farmer* 子桶；schema=3 新增 ONLINE 联机桶。三者均支持导入。
         val schema = root.optInt("schema", 1)
-        if (schema !in 1..2) throw IllegalArgumentException("不支持的备份格式")
+        if (schema !in 1..3) throw IllegalArgumentException("不支持的备份格式")
         val settings = root.getJSONObject("settings")
         val farmer = Difficulty.valueOf(settings.optString("farmer_teammate_strategy", Difficulty.NORMAL.name))
         val hint = Difficulty.valueOf(settings.optString("player_hint_strategy", Difficulty.NORMAL.name))
@@ -187,7 +272,13 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                 )
             }
         }
-        return ImportedBackup(farmer, hint, sec, imported)
+        val online = statsObj.optJSONObject("ONLINE")?.let {
+            GameStats(
+                it.optInt("score", 0), it.optInt("games", 0), it.optInt("wins", 0),
+                it.optInt("lg", 0), it.optInt("lw", 0), it.optInt("fg", 0), it.optInt("fw", 0)
+            )
+        }
+        return ImportedBackup(farmer, hint, sec, imported, online)
     }
 
     private fun exportBackup(uri: Uri) {
@@ -238,6 +329,9 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         playerHintStrategy = data.hint
         masterThinkSeconds = data.sec
         for ((m, st) in data.stats) stats[m] = st
+        data.online?.let { onlineStats.score = it.score; onlineStats.games = it.games; onlineStats.wins = it.wins
+            onlineStats.landlordGames = it.landlordGames; onlineStats.landlordWins = it.landlordWins
+            onlineStats.farmerGames = it.farmerGames; onlineStats.farmerWins = it.farmerWins }
         saveMasterStrategy()
         saveStats()
         gameEngine.farmerTeammateStrategy = data.farmer
@@ -246,6 +340,7 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         gameSurfaceView.setMasterStrategy(data.farmer, data.hint)
         gameSurfaceView.setMasterThinkSeconds(data.sec)
         for ((m, st) in stats) gameSurfaceView.setModeStats(m, st.score, st.games, st.wins, st.landlordGames, st.landlordWins, st.farmerGames, st.farmerWins)
+        pushOnlineStatsToUi()
         toast("已导入备份")
     }
 
@@ -278,6 +373,26 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         // 之后的 WindowCompat.setDecorFitsSystemWindows 等调用不会再触发 feature 冲突）
         gameSurfaceView = GameSurfaceView(this)
 
+        // 根布局：SurfaceView 全屏 + 房间地址 EditText 浮层（仅加入房间且未连接时显示）
+        rootLayout = FrameLayout(this)
+        rootLayout.addView(
+            gameSurfaceView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        addressInput = createAddressInput()
+        rootLayout.addView(
+            addressInput,
+            FrameLayout.LayoutParams(0, 0).apply { gravity = Gravity.TOP or Gravity.LEFT }
+        )
+        addressInput.visibility = View.GONE
+
+        // 加载已保存头像
+        myAvatar = AvatarStore.load(this)
+        myAvatarBytes = AvatarStore.encodeForNetwork(myAvatar)
+
         // 初始化游戏引擎
         gameEngine = GameEngine()
         gameEngine.callback = this
@@ -285,7 +400,14 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         for ((mode, st) in stats) {
             gameSurfaceView.setModeStats(mode, st.score, st.games, st.wins, st.landlordGames, st.landlordWins, st.farmerGames, st.farmerWins)
         }
+        pushOnlineStatsToUi()
         gameSurfaceView.setDisplayMode(Difficulty.NORMAL)
+
+        // 联机界面回调
+        gameSurfaceView.onOnlineAction = { action -> handleOnlineAction(action) }
+        gameSurfaceView.onAddressFieldLayout = { rect -> layoutAddressInput(rect) }
+        gameSurfaceView.onRequestAvatarPick = { avatarPicker.launch("image/*") }
+        gameSurfaceView.onShareAddress = { address -> shareRoomAddress(address) }
 
         // 主界面设置：重置某模式统计数据（清零并持久化）
         gameSurfaceView.onResetStats = { mode ->
@@ -330,7 +452,7 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         gameSurfaceView.onImportRequested = { launchImportBackup() }
         gameSurfaceView.onImportConfirmed = { applyImportedBackup() }
 
-        setContentView(gameSurfaceView)
+        setContentView(rootLayout)
 
         // 沉浸式 + 挖孔屏适配：让内容延伸到刘海/挖孔区域，横屏无黑边。
         // 必须放在 setContentView 之后：WindowCompat.setDecorFitsSystemWindows
@@ -423,10 +545,378 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         if (hasFocus) applyImmersiveFullscreen()
     }
 
+    // ==================== 联机：界面与网络接线 ====================
+
+    /** 房间地址输入框（叠在画布绘制的输入框上，仅加入房间且未连接时显示） */
+    private fun createAddressInput(): EditText {
+        return EditText(this).apply {
+            background = null
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#90A4AE"))
+            hint = "输入主机房间 ip:端口"
+            textSize = 20f
+            isSingleLine = true
+            gravity = Gravity.CENTER_VERTICAL
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setPadding(28, 0, 28, 0)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    connectToHost()
+                    true
+                } else false
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    gameSurfaceView.joinAddress = s?.toString() ?: ""
+                }
+            })
+        }
+    }
+
+    /** 按画布给出的矩形摆放输入框；rect=null 时隐藏 */
+    private fun layoutAddressInput(rect: RectF?) {
+        if (!::addressInput.isInitialized) return
+        if (rect == null) {
+            if (addressInput.visibility != View.GONE) {
+                addressInput.visibility = View.GONE
+                hideKeyboard()
+            }
+            return
+        }
+        val lp = addressInput.layoutParams as? FrameLayout.LayoutParams ?: return
+        lp.width = rect.width().toInt().coerceAtLeast(1)
+        lp.height = rect.height().toInt().coerceAtLeast(1)
+        lp.leftMargin = rect.left.toInt()
+        lp.topMargin = rect.top.toInt()
+        addressInput.layoutParams = lp
+        if (addressInput.visibility != View.VISIBLE) addressInput.visibility = View.VISIBLE
+        if (addressInput.text?.toString() != gameSurfaceView.joinAddress) {
+            addressInput.setText(gameSurfaceView.joinAddress)
+            addressInput.setSelection(addressInput.text?.length ?: 0)
+        }
+    }
+
+    private fun hideKeyboard() {
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(addressInput.windowToken, 0)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 客户端昵称：同一次运行内保持一致，重连时沿用 */
+    private var guestNameCache: String? = null
+    private fun guestName(): String =
+        guestNameCache ?: ("玩家" + (10..99).random()).also { guestNameCache = it }
+
+    private fun handleOnlineAction(action: String) {
+        when (action) {
+            "online_create" -> startHostRoom()
+            "online_join" -> {
+                gameSurfaceView.onlineStatus = "输入主机地址后点连接"
+                gameSurfaceView.openJoinRoom()
+            }
+            "online_back" -> {
+                when (gameSurfaceView.onlineView) {
+                    GameSurfaceView.OnlineView.CHOOSE -> gameSurfaceView.closeOnlineUi()
+                    GameSurfaceView.OnlineView.CREATE -> leaveHostToChoose()
+                    GameSurfaceView.OnlineView.JOIN -> leaveClientToChoose()
+                    else -> {}
+                }
+            }
+            "online_connect" -> connectToHost()
+            "online_disconnect" -> {
+                onlineClient?.disconnect()
+                gameSurfaceView.setOnlineConnection(false, false, "已断开")
+            }
+            "online_start" -> {
+                onlineHost?.startGame()
+            }
+            "online_pick_avatar" -> avatarPicker.launch("image/*")
+            "online_share_v4", "online_share_v6" -> {
+                val host = onlineHost ?: return
+                val port = host.tcpPort
+                val addr = if (action == "online_share_v4") "${host.ipv4Address}:$port"
+                else "[${host.ipv6Address}]:$port"
+                shareRoomAddress(addr)
+            }
+            "online_room" -> returnToRoomAfterGame()
+            "online_exit" -> leaveOnlineToMenu()
+            else -> if (action.startsWith("online_seat_")) {
+                val seat = action.removePrefix("online_seat_").toIntOrNull() ?: return
+                onlineClient?.claimSeat(seat)
+            }
+        }
+    }
+
+    private fun startHostRoom() {
+        val host = onlineHost ?: OnlineHost(
+            gameEngine,
+            { block -> mainHandler.post { block() } },
+            hostNetworkListener
+        ) { masterThinkSeconds * 1000L }.also { onlineHost = it }
+        if (!host.start("房主")) {
+            onlineHost = null
+            return
+        }
+        // 从客户端模式切到主机模式
+        onlineClient?.disconnect()
+        onlineClient = null
+        seatQuality.fill(NetQuality(-1, -1))
+        gameEngine.exitOnline()
+        gameSurfaceView.openCreateRoom()
+        gameSurfaceView.setOnlineConnection(true, false, "房间已创建，等待玩家加入…")
+        gameSurfaceView.onlineIpv4 = host.ipv4Address
+        gameSurfaceView.onlineIpv6 = host.ipv6Address
+        gameSurfaceView.onlinePort = host.tcpPort
+        host.setHostAvatar(myAvatarBytes)
+        refreshOnlineRoomUi()
+    }
+
+    private fun connectToHost() {
+        val text = gameSurfaceView.joinAddress.ifBlank { addressInput.text?.toString() ?: "" }
+        val parsed = OnlineClient.parseAddress(text)
+        if (parsed == null) {
+            toast("地址格式不正确，例如 192.168.1.5:8866 或 [2408::1]:8866")
+            return
+        }
+        hideKeyboard()
+        addressInput.clearFocus()
+        // 主机房间与客户端模式互斥
+        onlineHost?.stop()
+        onlineHost = null
+        val client = onlineClient ?: OnlineClient(
+            gameEngine,
+            { block -> mainHandler.post { block() } },
+            clientNetworkListener
+        ).also { onlineClient = it }
+        gameSurfaceView.setOnlineConnection(false, true, "正在连接 ${parsed.first}:${parsed.second} …")
+        client.start(parsed.first, parsed.second, guestName(), myAvatarBytes)
+    }
+
+    private fun shareRoomAddress(address: String) {
+        try {
+            val text = "斗地主联机房间：$address\n打开游戏 → 联机 → 加入房间，输入上面的地址即可加入。"
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+                putExtra(Intent.EXTRA_SUBJECT, "斗地主联机邀请")
+            }
+            startActivity(Intent.createChooser(send, "分享房间地址"))
+        } catch (_: Exception) {
+            toast("分享失败")
+        }
+    }
+
+    private fun leaveHostToChoose() {
+        onlineHost?.stop()
+        onlineHost = null
+        seatQuality.fill(NetQuality(-1, -1))
+        gameEngine.exitOnline()
+        gameSurfaceView.openOnlineChoose()
+    }
+
+    private fun leaveClientToChoose() {
+        onlineClient?.disconnect()
+        onlineClient = null
+        seatQuality.fill(NetQuality(-1, -1))
+        gameEngine.exitOnline()
+        gameSurfaceView.openOnlineChoose()
+    }
+
+    private fun leaveOnlineToMenu() {
+        onlineHost?.stop()
+        onlineHost = null
+        onlineClient?.disconnect()
+        onlineClient = null
+        gameEngine.exitOnline()
+        if (gameEngine.stateMachine.phase != com.doudizhu.game.state.GamePhase.MENU) {
+            gameEngine.returnToMenu()
+        }
+        gameSurfaceView.clearAllPlayedCards()
+        gameSurfaceView.closeOnlineUi()
+        seatQuality.fill(NetQuality(-1, -1))
+        avatarCache.clear()
+    }
+
+    /** 一局结束：返回房间等待房主再次开局 */
+    private fun returnToRoomAfterGame() {
+        gameSurfaceView.clearAllPlayedCards()
+        gameSurfaceView.onlineInGame = false
+        gameEngine.returnToMenu()
+        if (onlineHost != null) {
+            onlineHost?.returnToRoom()
+            gameSurfaceView.openCreateRoom()
+            gameSurfaceView.onlineStatus = "等待玩家加入…"
+        } else {
+            gameSurfaceView.openJoinRoom()
+            gameSurfaceView.setOnlineConnection(true, false, "等待房主开始下一局…")
+        }
+        refreshOnlineRoomUi()
+    }
+
+    private fun saveAvatarFromUri(uri: Uri) {
+        thread {
+            val bmp = AvatarStore.saveFromUri(this, uri)
+            runOnUiThread {
+                if (bmp != null) {
+                    applyLocalAvatar(bmp)
+                    toast("头像已保存")
+                } else {
+                    toast("头像设置失败")
+                }
+            }
+        }
+    }
+
+    private fun applyLocalAvatar(bitmap: Bitmap) {
+        myAvatar = bitmap
+        myAvatarBytes = AvatarStore.encodeForNetwork(bitmap)
+        avatarCache.clear()
+        onlineHost?.setHostAvatar(myAvatarBytes)
+        onlineClient?.updateAvatar(myAvatarBytes)
+        refreshOnlineRoomUi()
+        gameSurfaceView.refresh()
+    }
+
+    private fun avatarForSeat(seat: Int, bytes: ByteArray?): Bitmap? {
+        val source = bytes ?: if (seat == 0 && onlineHost != null) myAvatarBytes
+        else if (onlineClient?.mySeat == seat) myAvatarBytes else null
+        if (source == null) return null
+        val hash = source.contentHashCode()
+        val cached = avatarCache[seat]
+        if (cached != null && cached.first == hash) return cached.second
+        val bmp = AvatarStore.decode(source)
+        avatarCache[seat] = hash to bmp
+        return bmp
+    }
+
+    /** 把主机/客户端房间状态映射为 UI 座位卡片 */
+    private fun refreshOnlineRoomUi() {
+        val host = onlineHost
+        val client = onlineClient
+        val isHost = host != null
+        val seats: List<SeatState> = host?.seatsSnapshot() ?: client?.seatsSnapshot() ?: emptyList()
+        val mySeat = if (isHost) 0 else client?.mySeat ?: -1
+        val inGameNow = (host?.gameActive == true) || gameSurfaceView.onlineInGame
+        val list = (0..2).map { i ->
+            val s = seats.firstOrNull { it.seat == i }
+            val aiSeat = s == null || s.isAI
+            val name = when {
+                !aiSeat -> s!!.name.takeIf { it.isNotBlank() } ?: when (i) {
+                    0 -> "房主"
+                    1 -> "玩家2"
+                    else -> "玩家3"
+                }
+                i == 0 -> "房主"
+                i == 1 -> "电脑A"
+                else -> "电脑B"
+            }
+            GameSurfaceView.RoomSeatUi(
+                seat = i,
+                name = name,
+                isHostSeat = i == 0,
+                isAI = s?.isAI ?: true,
+                claimed = s?.claimed ?: false,
+                connected = s?.connected ?: false,
+                isMe = i == mySeat,
+                avatar = avatarForSeat(i, s?.avatar),
+                quality = seatQuality[i]
+            )
+        }
+        gameSurfaceView.setOnlineRoom(list, mySeat, isHost, inGameNow)
+    }
+
+    private val hostNetworkListener = object : OnlineHost.Listener {
+        override fun onRoomChanged() {
+            val host = onlineHost ?: return
+            gameSurfaceView.onlineIpv4 = host.ipv4Address
+            gameSurfaceView.onlineIpv6 = host.ipv6Address
+            gameSurfaceView.onlinePort = host.tcpPort
+            refreshOnlineRoomUi()
+        }
+
+        override fun onSeatQuality(seat: Int, quality: NetQuality) {
+            seatQuality[seat] = quality
+            // 主机视角：全局座位号即本地索引，直接更新对局内头像下方的质量显示
+            gameSurfaceView.setOnlineQualityAt(seat, quality)
+            if (gameSurfaceView.onlineView != GameSurfaceView.OnlineView.NONE) {
+                refreshOnlineRoomUi()
+            }
+        }
+
+        override fun onError(message: String) {
+            toast(message)
+        }
+    }
+
+    private val clientNetworkListener = object : OnlineClient.Listener {
+        override fun onConnectionChanged(state: OnlineClient.State, message: String) {
+            when (state) {
+                OnlineClient.State.CONNECTED ->
+                    gameSurfaceView.setOnlineConnection(true, false, message.ifBlank { "已连接主机" })
+                OnlineClient.State.CONNECTING ->
+                    gameSurfaceView.setOnlineConnection(false, true, message)
+                OnlineClient.State.RECONNECTING ->
+                    gameSurfaceView.setOnlineConnection(false, true, message)
+                OnlineClient.State.FAILED -> {
+                    gameSurfaceView.setOnlineConnection(false, false, message)
+                    toast(message)
+                }
+                OnlineClient.State.IDLE ->
+                    gameSurfaceView.setOnlineConnection(false, false, message)
+            }
+        }
+
+        override fun onRoomChanged(seats: List<SeatState>, hostSeat: Int, inGame: Boolean) {
+            refreshOnlineRoomUi()
+        }
+
+        override fun onSeatChanged(seat: Int) {
+            gameSurfaceView.onlineMySeat = seat.coerceAtLeast(0)
+            refreshOnlineRoomUi()
+        }
+
+        override fun onGameStarted() {
+            gameSurfaceView.onlineView = GameSurfaceView.OnlineView.NONE
+            gameSurfaceView.onlineInGame = true
+            refreshOnlineRoomUi()
+        }
+
+        override fun onResumed() {
+            gameSurfaceView.onlineView = GameSurfaceView.OnlineView.NONE
+            gameSurfaceView.onlineInGame = true
+            refreshOnlineRoomUi()
+            gameSurfaceView.syncOnlineAfterResume()
+        }
+
+        override fun onQuality(seats: List<NetQuality>) {
+            gameSurfaceView.setOnlineQuality(seats)
+            val my = onlineClient?.mySeat ?: return
+            if (my in 0..2) {
+                for (local in 0..2) seatQuality[(my + local) % 3] = seats.getOrElse(local) { NetQuality(-1, -1) }
+            }
+            if (gameSurfaceView.onlineView != GameSurfaceView.OnlineView.NONE) refreshOnlineRoomUi()
+        }
+
+        override fun onToast(message: String) {
+            toast(message)
+        }
+
+        override fun onHostClosed(message: String) {
+            toast(message)
+            leaveOnlineToMenu()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        // 如果游戏还没开始，启动新游戏
-        if (gameEngine.stateMachine.phase == com.doudizhu.game.state.GamePhase.DEALING
+        // 如果游戏还没开始，启动新游戏（联机对局由主机/房间驱动，不能本地开局）
+        if (!gameEngine.isOnline
+            && gameEngine.stateMachine.phase == com.doudizhu.game.state.GamePhase.DEALING
             && gameEngine.players[0].handCards.isEmpty()) {
             gameEngine.startNewGame()
         }
@@ -436,9 +926,17 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
 
     override fun onDealingComplete() {
         runOnUiThread {
+            if (gameEngine.isOnline) {
+                // 联机开局：关闭大厅遮罩，进入对局界面并刷新头像
+                gameSurfaceView.onlineView = GameSurfaceView.OnlineView.NONE
+                gameSurfaceView.onlineInGame = true
+                refreshOnlineRoomUi()
+            }
             // 启动 3 秒手牌逐张滑入动画；动画结束后决定首位叫分玩家，先用与「xx成为地主」
             // 相同的中央提示框展示「xx开始叫地主」，保持 1s 关闭后再正式进入叫分流程。
             gameSurfaceView.startHandReveal {
+                // 客户端镜像：叫分节拍完全由主机事件驱动，本地不选首位、不自动推进
+                if (gameEngine.onlineRole == OnlineRole.CLIENT) return@startHandReveal
                 val firstBidder = gameEngine.prepareFirstBidder()
                 val firstName = gameEngine.players[firstBidder].name
                 gameSurfaceView.showCenterPopup("${firstName}开始叫地主", 1000L) {
@@ -562,9 +1060,10 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             val humanGain = if (isHumanLandlord) unitScore * 2 else unitScore
             val springTag = if (isSpring) "（春天×2）" else ""
 
-            // 按本局 AI 难度归入对应模式的统计
+            // 联机对局记入联机统计；单机按本局 AI 难度归入对应模式
+            val online = gameEngine.isOnline
             val mode = gameEngine.aiDifficulty
-            val st = stats[mode]!!
+            val st = if (online) onlineStats else stats[mode]!!
 
             if (isHumanWin) {
                 st.score += humanGain.toInt()
@@ -590,8 +1089,12 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                 st.farmerGames++
                 if (isHumanWin) st.farmerWins++
             }
-            gameSurfaceView.setModeStats(mode, st.score, st.games, st.wins, st.landlordGames, st.landlordWins, st.farmerGames, st.farmerWins)
-            gameSurfaceView.setDisplayMode(mode)
+            if (online) {
+                pushOnlineStatsToUi()
+            } else {
+                gameSurfaceView.setModeStats(mode, st.score, st.games, st.wins, st.landlordGames, st.landlordWins, st.farmerGames, st.farmerWins)
+                gameSurfaceView.setDisplayMode(mode)
+            }
             gameSurfaceView.refresh()
             saveStats()
         }
@@ -607,6 +1110,20 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         // 兜底保存：应用退到后台时持久化积分与胜率，避免异常退出丢数据
         saveStats()
         saveMasterStrategy()
+    }
+
+    override fun onDestroy() {
+        try {
+            onlineHost?.stop()
+        } catch (_: Throwable) {
+        }
+        onlineHost = null
+        try {
+            onlineClient?.disconnect()
+        } catch (_: Throwable) {
+        }
+        onlineClient = null
+        super.onDestroy()
     }
 
     override fun onRequestRefresh() {

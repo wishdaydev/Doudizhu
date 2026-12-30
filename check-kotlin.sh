@@ -16,18 +16,24 @@ mkdir -p "$CHECK_DIR"
 GRADLE_LIB=$(ls -d /root/.local/share/mise/installs/gradle/*/gradle-*/lib 2>/dev/null | head -1)
 JDK17=$(ls -d /root/.local/share/mise/installs/java/17 2>/dev/null | head -1)
 [ -n "$JDK17" ] && export JAVA_HOME="$JDK17" PATH="$JDK17/bin:$PATH"
+# 纯逻辑文件现在也用到 org.json / Bitmap 等 Android SDK 类（联机协议、头像裁剪），
+# 若本机有 android.jar 则加入 classpath，避免误报 resolved 失败。
+ANDROID_JAR=$(ls -d /root/android-sdk/platforms/*/android.jar 2>/dev/null | head -1)
+KOTLINC_CP=""
 if ! command -v "$KOTLINC" >/dev/null 2>&1; then
     if [ -n "$GRADLE_LIB" ] && [ -f "$GRADLE_LIB/kotlin-compiler-embeddable-2.0.21.jar" ]; then
         KOTLINC() {
             java -cp "$GRADLE_LIB/*" \
                 org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
-                -cp "$GRADLE_LIB/kotlin-stdlib-2.0.21.jar" "$@"
+                -cp "$GRADLE_LIB/kotlin-stdlib-2.0.21.jar${ANDROID_JAR:+:$ANDROID_JAR}" "$@"
         }
     else
         echo "❌ 找不到 kotlinc 或 kotlin-compiler-embeddable，无法执行编译预检"
         rm -rf "$CHECK_DIR"
         exit 1
     fi
+else
+    [ -n "$ANDROID_JAR" ] && KOTLINC_CP="-cp $ANDROID_JAR"
 fi
 
 # 收集所有纯逻辑的 kt 文件（排除 Android UI 文件，避免引入 SDK 依赖）
@@ -41,7 +47,7 @@ echo ""
 
 # 编译所有文件（跨文件引用可被解析，类型推断完整）
 # shellcheck disable=SC2086
-ERRORS=$($KOTLINC $FILES -d "$CHECK_DIR" 2>&1) || true
+ERRORS=$($KOTLINC $FILES -d "$CHECK_DIR" $KOTLINC_CP 2>&1) || true
 
 # 过滤无关噪音：仅保留项目代码文件的真实错误行
 REAL_ERRORS=$(echo "$ERRORS" | grep -E "^.*\.kt:[0-9]+:" \

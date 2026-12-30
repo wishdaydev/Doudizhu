@@ -25,8 +25,8 @@ enum class Difficulty {
  */
 data class Player(
     val index: Int,
-    val name: String,
-    val isHuman: Boolean,
+    var name: String,
+    var isHuman: Boolean,
     var difficulty: Difficulty = Difficulty.NORMAL
 ) {
     /** 手牌列表（CopyOnWrite：绘制线程与UI线程并发读写安全） */
@@ -37,6 +37,16 @@ data class Player(
 
     /** 叫分（0表示不叫） */
     var bidScore: Int = 0
+
+    /**
+     * 联机模式：该座位当前是否由 AI 代管。
+     * 未占座的空位恒为 true；远端玩家断线超时后由主机置 true（AI 临时接管），
+     * 重连成功后再置回 false 由玩家重新接手。
+     */
+    var aiControlled: Boolean = false
+
+    /** 联机模式：远端玩家的连接状态（本地玩家恒 true，AI 座位无意义） */
+    var connected: Boolean = true
 
     /** 获取手牌数量 */
     val cardCount: Int get() = handCards.size

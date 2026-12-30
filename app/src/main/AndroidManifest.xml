@@ -4,6 +4,9 @@
 
     <!-- 振动反馈权限 -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 联机模式：TCP/UDP 局域网与 IPv6 公网直连 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
         android:allowBackup="true"

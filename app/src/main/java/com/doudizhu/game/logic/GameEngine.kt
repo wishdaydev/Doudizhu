@@ -38,10 +38,78 @@ interface GameEngineCallback {
 }
 
 /**
+ * 联机角色：单机 / 主机（权威）/ 客户端（镜像）
+ */
+enum class OnlineRole { NONE, HOST, CLIENT }
+
+/**
+ * 主机权威事件出口：由联机层（OnlineHost）实现，把引擎裁决结果广播给所有客户端。
+ * 所有回调均在主线程调用。
+ */
+interface OnlineAuthoritySink {
+    /** 发牌完成：hands 按本地索引（主机视角即座位号）给出三家手牌，仅用于分别下发私有手牌 */
+    fun onGameDealt(hands: List<List<Card>>, bottom: List<Card>, firstBidder: Int, thinkMs: Long)
+    /** 首位叫分开始 */
+    fun onBiddingStart(seat: Int)
+    /** 某座位叫分结果（已折算为有效分） */
+    fun onBidApplied(seat: Int, score: Int)
+    /** 地主确定 */
+    fun onBiddingDone(landlordSeat: Int, bottom: List<Card>)
+    /** 轮到某座位行动 */
+    fun onTurn(seat: Int)
+    /** 某座位出牌 */
+    fun onPlayApplied(seat: Int, cards: List<Card>, group: CardGroup)
+    /** 某座位不出 */
+    fun onPassApplied(seat: Int)
+    /** 本局结束：hands 为三家剩余手牌（用于客户端翻开结算） */
+    fun onGameOver(winnerSeat: Int, landlordWin: Boolean, hands: List<List<Card>>)
+}
+
+/**
+ * 客户端本地操作出口：客户端 UI 的人类操作不本地裁决，统一转发给主机，
+ * 待主机广播权威事件后再由镜像引擎落账，保证三端状态一致。
+ */
+interface LocalActionSink {
+    fun onLocalBid(score: Int)
+    fun onLocalPlay(cards: List<Card>)
+    fun onLocalPass()
+}
+
+/**
  * 游戏引擎
  * 控制整体游戏流程，协调状态机、规则引擎和AI
  */
 class GameEngine {
+
+    /** 联机角色（NONE=单机；HOST=主机权威；CLIENT=客户端镜像） */
+    var onlineRole: OnlineRole = OnlineRole.NONE
+
+    /** 本机在房间中的座位号（0..2）；客户端镜像引擎的 players[0] 恒为「我」 */
+    var mySeat: Int = 0
+
+    /** 主机权威事件出口（仅 HOST 使用） */
+    var onlineSink: OnlineAuthoritySink? = null
+
+    /** 客户端本地操作出口（仅 CLIENT 使用） */
+    var localActionSink: LocalActionSink? = null
+
+    /** 联机开局时主机预先选定的首位叫分座位（随开局消息同步，保证三端一致） */
+    var onlineFirstBidder: Int = -1
+
+    /**
+     * 是否已经正式宣布开始叫分（「xx开始叫地主」提示框关闭后置 true）。
+     * 防止提示框展示的 1s 内玩家抢叫导致联机事件顺序错乱（bid 先于 biddingStart）。
+     */
+    private var biddingAnnounced: Boolean = false
+
+    fun isBiddingAnnounced(): Boolean = biddingAnnounced
+
+    /** 是否处于联机对局（主机或客户端） */
+    val isOnline: Boolean get() = onlineRole != OnlineRole.NONE
+
+    /** 该座位当前是否由 AI 操作（未占座 / 断线托管 / 纯 AI 座位） */
+    fun isAISeat(index: Int): Boolean = !players[index].isHuman || players[index].aiControlled
+
 
     companion object {
         /** 「轮到电脑A/B → 公布其叫分结果」之间的反应间隔（毫秒）：
@@ -121,18 +189,36 @@ class GameEngine {
      * 开始新游戏
      */
     fun startNewGame() {
+        // 客户端镜像引擎不接受本地开局，等待主机下发 start/resume
+        if (onlineRole == OnlineRole.CLIENT) return
+        // 单机：恢复默认玩家配置（联机对局会把名字/控制方式改成房间座位）
+        if (onlineRole == OnlineRole.NONE) {
+            players[0].name = "你"
+            players[0].isHuman = true
+            players[1].name = "电脑A"
+            players[1].isHuman = false
+            players[2].name = "电脑B"
+            players[2].isHuman = false
+            players.forEach {
+                it.aiControlled = false
+                it.connected = true
+            }
+        }
         // 新局：使任何在途的后台搜索结果作废
         searchEpoch++
         // 作废未完成的「地主弹窗 → 进入出牌」流程，防止重开/返回菜单后旧回调串场触发新对局状态切换
         pendingLandlordProceedIndex = -1
         // 递增叫分局代号：使在途的 AI 叫分延时任务立即作废，防止跨局串场
         bidEpoch++
+        // 新局发牌阶段尚未宣布叫分，禁止任何玩家抢叫
+        biddingAnnounced = false
         // 重置所有玩家状态
         players.forEach {
             it.handCards.clear()
             it.role = PlayerRole.FARMER
             it.bidScore = 0
-            if (!it.isHuman) it.difficulty = aiDifficulty
+            if (!it.isHuman || it.aiControlled) it.difficulty =
+                if (isOnline) Difficulty.MASTER else aiDifficulty
         }
         // 清零出牌记录
         playedByPlayer.forEach { it.fill(0) }
@@ -147,6 +233,17 @@ class GameEngine {
         // 洗牌发牌
         dealCards()
 
+        // 联机主机：发牌的同时确定首位叫分，并把开局信息（含各自私有手牌）下发客户端
+        if (onlineRole == OnlineRole.HOST) {
+            onlineFirstBidder = (0..2).random()
+            onlineSink?.onGameDealt(
+                players.map { it.handCards.toList() },
+                stateMachine.bottomCards.toList(),
+                onlineFirstBidder,
+                masterDeadlineMs
+            )
+        }
+
         // 通知UI发牌完成（由UI触发 3 秒手牌展示动画，动画结束后再进入叫分阶段）
         callback?.onDealingComplete()
     }
@@ -160,6 +257,7 @@ class GameEngine {
         // 作废在途的「地主弹窗 → 进入出牌」流程与 AI 叫分延时任务，防止回菜单后旧回调串场
         pendingLandlordProceedIndex = -1
         bidEpoch++
+        biddingAnnounced = false
         players.forEach { it.handCards.clear() }
         stateMachine.startMenu()
     }
@@ -172,7 +270,8 @@ class GameEngine {
      * @return 首个叫分玩家索引（0=人类 / 1=电脑A / 2=电脑B）
      */
     fun prepareFirstBidder(): Int {
-        val firstBidder = (0..2).random()
+        // 联机：主机在发牌时已随机选定并随开局消息下发，客户端镜子沿用同一位，保证一致
+        val firstBidder = if (isOnline && onlineFirstBidder in 0..2) onlineFirstBidder else (0..2).random()
         stateMachine.startBidding(firstBidder)
         return firstBidder
     }
@@ -186,11 +285,18 @@ class GameEngine {
         if (stateMachine.phase != GamePhase.BIDDING ||
             stateMachine.firstBidderIndex != firstBidder) return
 
+        // 正式宣布叫分（自此才允许叫分操作与客户端按钮显示）
+        biddingAnnounced = true
         callback?.onBiddingStart(firstBidder)
+        // 主机：把「开始叫分」同步给客户端（客户端由该事件切入 BIDDING）
+        onlineSink?.onBiddingStart(firstBidder)
+
+        // 客户端镜像：叫分节拍完全由主机事件驱动，不在本地调度任何 AI
+        if (onlineRole == OnlineRole.CLIENT) return
 
         // 如果是AI先叫：与后续各拍一致——结果保留期内完成推进（onBiddingStart 刷新画面）后，
         // 再进入该 AI 的叫分节拍（公布其结果 → 保留 1.5s → 下一位）；人类首位则直接等待点按。
-        if (!players[firstBidder].isHuman) {
+        if (isAISeat(firstBidder)) {
             val epoch = bidEpoch
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 if (epoch != bidEpoch) return@postDelayed
@@ -227,6 +333,16 @@ class GameEngine {
      * @param score 叫分值（0=不叫，1~3=叫分）
      */
     fun humanBid(score: Int) {
+        if (onlineRole == OnlineRole.CLIENT) {
+            // 客户端：本地不裁决，转发主机
+            if (biddingAnnounced && stateMachine.phase == GamePhase.BIDDING &&
+                stateMachine.currentPlayerIndex == 0
+            ) {
+                localActionSink?.onLocalBid(score)
+            }
+            return
+        }
+        if (!biddingAnnounced) return
         if (stateMachine.phase != GamePhase.BIDDING) return
         if (stateMachine.currentPlayerIndex != 0) return
         // 双保险：人类已在本轮叫过分（如刚叫 3 分、引擎保留 1.5s 才弹「xx成为地主」）时，
@@ -234,6 +350,22 @@ class GameEngine {
         if (0 in stateMachine.actedBidPlayers) return
 
         processBid(0, score)
+    }
+
+    /**
+     * 联机主机：处理某个远端座位的叫分（由 OnlineHost 在主线程调用）。
+     * @return 是否受理
+     */
+    fun submitRemoteBid(seat: Int, score: Int): Boolean {
+        if (onlineRole != OnlineRole.HOST) return false
+        if (!biddingAnnounced) return false
+        if (stateMachine.phase != GamePhase.BIDDING) return false
+        if (stateMachine.currentPlayerIndex != seat) return false
+        if (seat in stateMachine.actedBidPlayers) return false
+        // 已由 AI 接管的座位忽略旧客户端消息（重连后 aiControlled 会复位）
+        if (players[seat].aiControlled) return false
+        processBid(seat, score)
+        return true
     }
 
     /**
@@ -248,6 +380,7 @@ class GameEngine {
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
             // 跨局保护：重开/回菜单后在途的旧叫分任务直接丢弃
             if (epoch != bidEpoch) return@postDelayed
+            if (!isAISeat(playerIndex)) return@postDelayed
             if (stateMachine.phase != GamePhase.BIDDING ||
                 stateMachine.currentPlayerIndex != playerIndex) return@postDelayed
             processBid(playerIndex, calculateAIBid(player))
@@ -266,8 +399,8 @@ class GameEngine {
     private fun calculateAIBid(player: Player): Int {
         val hand = player.handCards
         val currentMaxBid = stateMachine.currentMaxBid
-        // 大师模式走 MasterAIDecision（其叫分使用更保守的 MASTER 阈值，低于普通模式积极性），其余走普通决策
-        return if (player.difficulty == Difficulty.MASTER) {
+        // 联机模式恒走大师叫分；单机大师模式走 MasterAIDecision，其余走普通决策
+        return if (isOnline || player.difficulty == Difficulty.MASTER) {
             MasterAIDecision.decideBid(hand, currentMaxBid)
         } else {
             AIDecision.decideBid(hand, currentMaxBid, player.difficulty)
@@ -285,6 +418,7 @@ class GameEngine {
         val realScore = stateMachine.computeRealBid(score)
         players[playerIndex].bidScore = realScore
         callback?.onPlayerBid(playerIndex, realScore)
+        onlineSink?.onBidApplied(playerIndex, realScore)
 
         val biddingDone = stateMachine.processBid(playerIndex, realScore)
 
@@ -313,7 +447,7 @@ class GameEngine {
                 if (epoch != bidEpoch) return@postDelayed
                 if (stateMachine.phase != GamePhase.BIDDING ||
                     stateMachine.currentPlayerIndex != nextPlayer) return@postDelayed
-                if (!players[nextPlayer].isHuman) {
+                if (isAISeat(nextPlayer)) {
                     // 下一位是电脑：不显示「思考中」，由 scheduleAIBid 短暂反应后即公布其结果
                     scheduleAIBid(nextPlayer)
                 } else {
@@ -346,6 +480,8 @@ class GameEngine {
             stateMachine.currentBidScore = stateMachine.currentMaxBid
 
             pendingLandlordProceedIndex = li
+            // 主机：先同步地主与底牌，客户端据此弹「xx成为地主」并等待进入出牌
+            onlineSink?.onBiddingDone(li, stateMachine.bottomCards.toList())
             callback?.onBiddingComplete(li, stateMachine.bottomCards.toList())
         } else {
             // 没人叫地主，重新发牌
@@ -362,13 +498,21 @@ class GameEngine {
         if (li < 0) return
         pendingLandlordProceedIndex = -1
 
+        if (onlineRole == OnlineRole.CLIENT) {
+            // 客户端镜像：只推进本地阶段，不调度 AI、不重复通知轮次（轮次由主机 turn 事件驱动）
+            if (stateMachine.phase != GamePhase.PLAYING) stateMachine.startPlaying()
+            callback?.onBiddingProceed(li)
+            return
+        }
+
         // 进入出牌阶段
         stateMachine.startPlaying()
         callback?.onBiddingProceed(li)
         callback?.onPlayerTurn(li)
+        onlineSink?.onTurn(li)
 
         // 如果地主是AI，由其先出牌
-        if (!players[li].isHuman) {
+        if (isAISeat(li)) {
             scheduleAIPlay(li)
         }
     }
@@ -378,27 +522,78 @@ class GameEngine {
      * @param selectedCards 选中的牌列表
      */
     fun humanPlay(selectedCards: List<Card>) {
+        if (onlineRole == OnlineRole.CLIENT) {
+            if (stateMachine.phase == GamePhase.PLAYING && stateMachine.currentPlayerIndex == 0) {
+                localActionSink?.onLocalPlay(selectedCards)
+            }
+            return
+        }
         if (stateMachine.phase != GamePhase.PLAYING) return
         if (stateMachine.currentPlayerIndex != 0) return
+        playCards(0, selectedCards)
+    }
 
+    /**
+     * 联机主机：处理某个远端座位的出牌（按牌 id 在其手牌中查找，杜绝伪造未见牌）。
+     * @return 是否受理
+     */
+    fun submitRemotePlay(seat: Int, cardIds: List<Int>): Boolean {
+        if (onlineRole != OnlineRole.HOST) return false
+        if (stateMachine.phase != GamePhase.PLAYING) return false
+        if (stateMachine.currentPlayerIndex != seat) return false
+        if (players[seat].aiControlled) return false
+        val hand = players[seat].handCards
+        val cards = ArrayList<Card>(cardIds.size)
+        for (id in cardIds) {
+            val c = hand.firstOrNull { it.id == id } ?: return false
+            if (cards.any { it.id == id }) return false
+            cards.add(c)
+        }
+        if (cards.isEmpty()) return false
+        return playCards(seat, cards)
+    }
+
+    /**
+     * 统一出牌入口（本地人类 / 远端人类 / AI 共用）：
+     * 校验牌型与压制关系后落账，非法时返回 false（不改变任何状态）。
+     */
+    private fun playCards(playerIndex: Int, selectedCards: List<Card>): Boolean {
+        if (stateMachine.phase != GamePhase.PLAYING) return false
+        if (stateMachine.currentPlayerIndex != playerIndex) return false
         val group = CardRuleEngine.identify(selectedCards)
-        if (group.type == CardType.INVALID) return
-
+        if (group.type == CardType.INVALID) return false
         // 校验合法性
-        if (!CardRuleEngine.isValidPlay(group, stateMachine.lastPlayedGroup)) return
-
-        processPlay(0, selectedCards, group)
+        if (!CardRuleEngine.isValidPlay(group, stateMachine.lastPlayedGroup)) return false
+        processPlay(playerIndex, selectedCards, group)
+        return true
     }
 
     /**
      * 人类玩家不出
      */
     fun humanPass() {
+        if (onlineRole == OnlineRole.CLIENT) {
+            if (stateMachine.phase == GamePhase.PLAYING && stateMachine.currentPlayerIndex == 0) {
+                localActionSink?.onLocalPass()
+            }
+            return
+        }
         if (stateMachine.phase != GamePhase.PLAYING) return
         if (stateMachine.currentPlayerIndex != 0) return
         if (stateMachine.mustPlay()) return  // 必须出牌时不能过
 
         processPass(0)
+    }
+
+    /** 联机主机：处理某个远端座位的不出 */
+    fun submitRemotePass(seat: Int): Boolean {
+        if (onlineRole != OnlineRole.HOST) return false
+        if (stateMachine.phase != GamePhase.PLAYING) return false
+        if (stateMachine.currentPlayerIndex != seat) return false
+        if (players[seat].aiControlled) return false
+        if (stateMachine.mustPlay()) return false
+        processPass(seat)
+        return true
     }
 
     /**
@@ -419,12 +614,14 @@ class GameEngine {
         selectedCardIndices.clear()
 
         callback?.onPlayerPlay(playerIndex, cards, group)
+        onlineSink?.onPlayApplied(playerIndex, cards, group)
 
         // 检查是否结束
         val winner = stateMachine.checkGameOver(players.map { it.cardCount })
         if (winner >= 0) {
             stateMachine.startSettling()
             val isLandlordWin = players[winner].role == PlayerRole.LANDLORD
+            onlineSink?.onGameOver(winner, isLandlordWin, players.map { it.handCards.toList() })
             callback?.onGameOver(winner, isLandlordWin)
             stateMachine.endGame()
             return
@@ -432,8 +629,9 @@ class GameEngine {
 
         stateMachine.currentPlayerIndex = nextPlayer
         callback?.onPlayerTurn(nextPlayer)
+        onlineSink?.onTurn(nextPlayer)
 
-        if (!players[nextPlayer].isHuman) {
+        if (isAISeat(nextPlayer)) {
             scheduleAIPlay(nextPlayer)
         }
         callback?.onRequestRefresh()
@@ -445,11 +643,13 @@ class GameEngine {
     private fun processPass(playerIndex: Int) {
         val nextPlayer = stateMachine.processPass(playerIndex)
         callback?.onPlayerPass(playerIndex)
+        onlineSink?.onPassApplied(playerIndex)
 
         stateMachine.currentPlayerIndex = nextPlayer
         callback?.onPlayerTurn(nextPlayer)
+        onlineSink?.onTurn(nextPlayer)
 
-        if (!players[nextPlayer].isHuman) {
+        if (isAISeat(nextPlayer)) {
             scheduleAIPlay(nextPlayer)
         }
         callback?.onRequestRefresh()
@@ -467,6 +667,10 @@ class GameEngine {
      *  - 该 AI 是农民 且 人类是农民（即该 AI 是人类农民的队友）：取 [farmerTeammateStrategy] 设置。
      */
     private fun shouldUseMasterPlay(playerIndex: Int): Boolean {
+        // 非 AI 操作的座位（含重连后已交还控制权的远端玩家）永不由 AI 决策
+        if (!isAISeat(playerIndex)) return false
+        // 联机模式：AI 不论地主/农民一律使用大师算法
+        if (isOnline) return true
         if (aiDifficulty != Difficulty.MASTER) return false
         val p = players[playerIndex]
         if (p.isHuman) return false
@@ -481,6 +685,7 @@ class GameEngine {
         val turnStartMs = System.currentTimeMillis()
         val epoch = searchEpoch
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if (!isAISeat(playerIndex)) return@postDelayed
             if (stateMachine.phase != GamePhase.PLAYING) return@postDelayed
             if (stateMachine.currentPlayerIndex != playerIndex) return@postDelayed
 
@@ -527,6 +732,7 @@ class GameEngine {
         }
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
             if (epoch != searchEpoch) return@postDelayed
+            if (!isAISeat(playerIndex)) return@postDelayed
             if (stateMachine.phase != GamePhase.PLAYING) return@postDelayed
             if (stateMachine.currentPlayerIndex != playerIndex) return@postDelayed
             applyAIDecision(playerIndex, decision)
@@ -549,6 +755,7 @@ class GameEngine {
             // 切回主线程应用，并二次校验局面未被新局/换人改变
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 if (epoch != searchEpoch) return@post
+                if (!isAISeat(playerIndex)) return@post
                 if (stateMachine.phase != GamePhase.PLAYING) return@post
                 if (stateMachine.currentPlayerIndex != playerIndex) return@post
                 applyAIDecisionPaced(playerIndex, decision, turnStartMs, epoch)
@@ -679,11 +886,11 @@ class GameEngine {
         } else {
             players.filter { it.index == landlordIndex }
         }
-        val opponentsHuman = opponents.any { it.isHuman }
+        val opponentsHuman = opponents.any { it.isHuman && !it.aiControlled }
         // 仅地主根时，记录人类农民的索引（供地主搜索做对手建模）。农民根恒为 -1，
         // 因此农民方搜索与普通模式永远不会进入人类建模分支。
         val humanFarmerIndex = if (role == PlayerRole.LANDLORD) {
-            opponents.firstOrNull { it.isHuman }?.index ?: -1
+            opponents.firstOrNull { it.isHuman && !it.aiControlled }?.index ?: -1
         } else {
             -1
         }
@@ -705,6 +912,227 @@ class GameEngine {
      * 获取某个玩家的合法剩余手牌数
      */
     fun getCardCount(index: Int): Int = legalCardCount(index)
+
+    // ==================== 联机：主机控制权 / 客户端镜像 ====================
+
+    /** 主机：设置某座位是否由 AI 接管（断线托管 / 玩家重连交还控制权） */
+    fun setSeatControl(seat: Int, ai: Boolean) {
+        if (onlineRole != OnlineRole.HOST || seat !in 0..2) return
+        players[seat].aiControlled = ai
+        players[seat].connected = !ai
+        players[seat].difficulty = if (ai) Difficulty.MASTER else Difficulty.NORMAL
+        if (!ai) return
+        // 断线时若正值其行动，立即交给 AI 接手
+        when (stateMachine.phase) {
+            GamePhase.BIDDING -> {
+                if (stateMachine.currentPlayerIndex == seat && seat !in stateMachine.actedBidPlayers) {
+                    scheduleAIBid(seat)
+                }
+            }
+            GamePhase.PLAYING -> {
+                if (stateMachine.currentPlayerIndex == seat) scheduleAIPlay(seat)
+            }
+            else -> {}
+        }
+    }
+
+    /** 全局座位 → 本机镜像索引 */
+    fun localIndexForSeat(seat: Int): Int = ((seat - mySeat) % 3 + 3) % 3
+
+    /** 本机镜像索引 → 全局座位 */
+    fun seatForLocalIndex(local: Int): Int = (mySeat + local) % 3
+
+    /** 未知手牌的占位牌（id 为负，避免与真实牌冲突；仅用于显示张数，结算时会被真实手牌替换） */
+    private fun placeholderCard(local: Int, n: Int) =
+        Card(com.doudizhu.game.model.Suit.SPADE, 3, -(local * 100 + n + 1))
+
+    /**
+     * 客户端镜像：接收主机开局信息并重建本地引擎状态。
+     * @param namesBySeat/aiBySeat/connectedBySeat 按全局座位索引给出的玩家元数据
+     * @param countsBySeat 按全局座位给出的当前手牌张数（自己的手牌由 myHand 提供）
+     * @param silent 断线重连回放时为 true：不触发发牌动画等一次性回调
+     */
+    fun applyOnlineGameStart(
+        mySeatIndex: Int,
+        namesBySeat: List<String>,
+        aiBySeat: List<Boolean>,
+        connectedBySeat: List<Boolean>,
+        myHand: List<Card>,
+        countsBySeat: IntArray,
+        bottom: List<Card>,
+        firstBidderSeat: Int,
+        thinkMs: Long,
+        silent: Boolean
+    ) {
+        onlineRole = OnlineRole.CLIENT
+        mySeat = mySeatIndex.coerceIn(0, 2)
+        masterDeadlineMs = thinkMs
+        searchEpoch++
+        bidEpoch++
+        pendingLandlordProceedIndex = -1
+
+        selectedCardIndices.clear()
+        players.forEach {
+            it.handCards.clear()
+            it.role = PlayerRole.FARMER
+            it.bidScore = 0
+        }
+        playedByPlayer.forEach { it.fill(0) }
+        stateMachine.startDealing()
+        biddingAnnounced = false
+
+        for (local in 0..2) {
+            val seat = seatForLocalIndex(local)
+            val p = players[local]
+            p.name = namesBySeat.getOrElse(seat) { if (seat == 0) "房主" else "玩家${seat + 1}" }
+            val isAiSeat = aiBySeat.getOrElse(seat) { seat != 0 }
+            val connected = connectedBySeat.getOrElse(seat) { true }
+            p.isHuman = !isAiSeat
+            p.connected = connected
+            p.aiControlled = isAiSeat || !connected
+            p.difficulty = if (p.isHuman && !p.aiControlled) Difficulty.NORMAL else Difficulty.MASTER
+        }
+        // 自己恒为真人且在线
+        players[0].isHuman = true
+        players[0].connected = true
+        players[0].aiControlled = false
+
+        players[0].handCards.addAll(myHand.sortedBy { it.rank })
+        for (local in 1..2) {
+            val seat = seatForLocalIndex(local)
+            val cnt = countsBySeat.getOrElse(seat) { 17 }.coerceIn(0, 20)
+            repeat(cnt) { players[local].handCards.add(placeholderCard(local, it)) }
+        }
+        stateMachine.bottomCards.clear()
+        stateMachine.bottomCards.addAll(bottom)
+        onlineFirstBidder = localIndexForSeat(firstBidderSeat)
+
+        if (!silent) callback?.onDealingComplete() else callback?.onRequestRefresh()
+    }
+
+    /** 客户端镜像：主机宣布开始叫分 */
+    fun applyOnlineBiddingStart(firstBidderSeat: Int, silent: Boolean = false) {
+        val local = localIndexForSeat(firstBidderSeat)
+        if (stateMachine.phase == GamePhase.BIDDING && stateMachine.firstBidderIndex == local) {
+            biddingAnnounced = true
+            return
+        }
+        stateMachine.startBidding(local)
+        biddingAnnounced = true
+        if (!silent) callback?.onBiddingStart(local) else callback?.onRequestRefresh()
+    }
+
+    /** 客户端镜像：某座位叫分结果 */
+    fun applyOnlineBid(seat: Int, score: Int, silent: Boolean = false) {
+        if (stateMachine.phase != GamePhase.BIDDING) return
+        val local = localIndexForSeat(seat)
+        players[local].bidScore = score
+        if (!silent) callback?.onPlayerBid(local, score)
+        stateMachine.processBid(local, score)
+        if (!silent) callback?.onRequestRefresh()
+    }
+
+    /** 客户端镜像：地主确定（底牌公开、地主收底牌） */
+    fun applyOnlineBiddingDone(landlordSeat: Int, bottom: List<Card>, silent: Boolean = false) {
+        val li = localIndexForSeat(landlordSeat)
+        stateMachine.bottomCards.clear()
+        stateMachine.bottomCards.addAll(bottom)
+        players[li].role = PlayerRole.LANDLORD
+        if (li == 0) {
+            players[0].handCards.addAll(bottom)
+            players[0].handCards.sortBy { it.rank }
+        } else {
+            repeat(bottom.size) { players[li].handCards.add(placeholderCard(li, 90 + it)) }
+        }
+        stateMachine.landlordIndex = li
+        stateMachine.hasLandlord = true
+        stateMachine.currentBidScore = stateMachine.currentMaxBid
+        pendingLandlordProceedIndex = li
+        // 注意：此处不立即切入 PLAYING。客户端的出牌阶段由主机 turn 事件
+        // （或本地「xx成为地主」弹窗关闭后的 proceedAfterLandlordPopup）推进，
+        // 避免客户端抢在主机之前开始出牌造成动作被拒。
+        if (!silent) callback?.onBiddingComplete(li, bottom) else callback?.onRequestRefresh()
+    }
+
+    /** 客户端镜像：轮到某座位行动 */
+    fun applyOnlineTurn(seat: Int, silent: Boolean = false) {
+        val local = localIndexForSeat(seat)
+        if (stateMachine.phase == GamePhase.BIDDING && stateMachine.hasLandlord) {
+            stateMachine.startPlaying()
+        }
+        stateMachine.currentPlayerIndex = local
+        if (!silent) callback?.onPlayerTurn(local) else callback?.onRequestRefresh()
+    }
+
+    /** 客户端镜像：某座位出牌 */
+    fun applyOnlinePlay(seat: Int, cards: List<Card>, silent: Boolean = false) {
+        if (stateMachine.phase != GamePhase.PLAYING) return
+        val local = localIndexForSeat(seat)
+        val player = players[local]
+        if (local == 0) {
+            cards.forEach { c -> player.handCards.removeIf { it.id == c.id } }
+        } else {
+            repeat(cards.size) {
+                if (player.handCards.isNotEmpty()) player.handCards.removeAt(0)
+            }
+        }
+        val group = CardRuleEngine.identify(cards)
+        if (group.type == CardType.INVALID) return
+        val next = stateMachine.processPlay(local, group)
+        selectedCardIndices.clear()
+        stateMachine.currentPlayerIndex = next
+        if (!silent) {
+            callback?.onPlayerPlay(local, cards, group)
+            callback?.onRequestRefresh()
+        }
+    }
+
+    /** 客户端镜像：某座位不出 */
+    fun applyOnlinePass(seat: Int, silent: Boolean = false) {
+        if (stateMachine.phase != GamePhase.PLAYING) return
+        val local = localIndexForSeat(seat)
+        val next = stateMachine.processPass(local)
+        stateMachine.currentPlayerIndex = next
+        if (!silent) {
+            callback?.onPlayerPass(local)
+            callback?.onRequestRefresh()
+        }
+    }
+
+    /** 客户端镜像：本局结束（handsByLocal 按本机索引给出三家剩余手牌） */
+    fun applyOnlineGameOver(
+        winnerSeat: Int,
+        landlordWin: Boolean,
+        handsByLocal: List<List<Card>>,
+        silent: Boolean = false
+    ) {
+        val winnerLocal = localIndexForSeat(winnerSeat)
+        if (handsByLocal.size == 3) {
+            players.forEachIndexed { i, p ->
+                p.handCards.clear()
+                p.handCards.addAll(handsByLocal[i].sortedBy { it.rank })
+            }
+        }
+        stateMachine.startSettling()
+        if (!silent) callback?.onGameOver(winnerLocal, landlordWin) else callback?.onRequestRefresh()
+        stateMachine.endGame()
+    }
+
+    /** 最近一手出牌（玩家索引 + 牌），供重连回放后恢复桌面展示 */
+    fun lastPlayDisplay(): Pair<Int, List<Card>>? = stateMachine.playHistory.lastOrNull()
+
+    /** 退出联机（返回主界面 / 房间解散），复位联机相关状态 */
+    fun exitOnline() {
+        onlineRole = OnlineRole.NONE
+        onlineSink = null
+        localActionSink = null
+        mySeat = 0
+        onlineFirstBidder = -1
+        players.forEach {
+            it.aiControlled = false
+            it.connected = true
+        }
+    }
 
     /**
      * 获取AI建议的最优出牌组合（给人类玩家用）
