@@ -559,7 +559,13 @@ class OnlineHost(
                 s.send(Proto.encode(Proto.T_END) { put("reason", "已断开连接") })
                 s.close()
                 s.offlineAt = System.currentTimeMillis()
-                onSessionOffline(s)
+                if (!gameActive) {
+                    // 大厅内主动断开：立即释放座位，方便其他玩家加入
+                    releaseSessionSeat(s)
+                } else {
+                    // 本局内主动断开：保留座位并交给 AI 托管，等待其重连接手
+                    onSessionOffline(s)
+                }
                 broadcastRoom()
                 listener.onRoomChanged()
             }

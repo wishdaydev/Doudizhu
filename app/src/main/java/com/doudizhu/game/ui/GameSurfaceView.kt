@@ -2967,8 +2967,8 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             val seat = seats.firstOrNull { it.seat == i }
             val isMe = seat?.isMe == true
             drawRoomSeat(canvas, rect, seat, i, highlight = isMe, ms = ms)
-            // 可点击占座：2/3 号位，连接成功后生效
-            if (i > 0 && onlineConnected) {
+            // 可点击占座：2/3 号位；连接成功且未开局时生效
+            if (i > 0 && onlineConnected && !onlineInGame) {
                 target.add(ButtonRect("占座", rect, 0, 0, "online_seat_$i"))
             }
         }

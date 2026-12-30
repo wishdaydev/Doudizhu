@@ -627,7 +627,11 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                     else -> {}
                 }
             }
-            "online_connect" -> connectToHost()
+            "online_connect" -> {
+                val st = onlineClient?.state
+                if (st == OnlineClient.State.CONNECTING || st == OnlineClient.State.RECONNECTING) return
+                connectToHost()
+            }
             "online_disconnect" -> {
                 onlineClient?.disconnect()
                 gameSurfaceView.setOnlineConnection(false, false, "已断开")
