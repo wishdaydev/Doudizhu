@@ -753,13 +753,15 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             return
         }
         val lp = et.layoutParams as FrameLayout.LayoutParams
-        val density = resources.displayMetrics.density
-        val padLeft = (18f * density).toInt()
+        // 内边距与字号跟随绘制坐标同尺度（px），保证不同分辨率/字体缩放下输入框文字不溢出
+        val padLeft = gameSurfaceView.getJoinInputPadPx().toInt()
+        val textPx = gameSurfaceView.getJoinInputTextPx()
         lp.width = rect.width().toInt()
         lp.height = rect.height().toInt()
         lp.leftMargin = rect.left.toInt()
         lp.topMargin = rect.top.toInt()
         et.setPadding(padLeft, 0, padLeft, 0)
+        if (textPx > 0f) et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, textPx)
         et.layoutParams = lp
         if (et.visibility != View.VISIBLE) {
             et.visibility = View.VISIBLE
@@ -986,11 +988,15 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             return
         }
         val room = latestLobby.roomId
+        // 地址单独放在第一行、与提示文案之间空一行且不带任何前缀，
+        // 对方收到后长按/双击即可整行选中复制，不会带上前后的提示文字
         val text = buildString {
-            append("斗地主联机房间邀请\n")
-            if (room.isNotEmpty()) append("房间号: $room\n")
-            append("连接地址: $line\n")
-            append("请打开游戏 → 联机 → 加入房间，输入该地址连接。")
+            append(line)
+            append("\n\n")
+            append("斗地主联机房间邀请")
+            if (room.isNotEmpty()) append("（房间号: $room）")
+            append("\n")
+            append("复制上方地址，打开游戏 → 联机 → 加入房间，粘贴即可连接。")
         }
         try {
             val send = Intent(Intent.ACTION_SEND).apply {
