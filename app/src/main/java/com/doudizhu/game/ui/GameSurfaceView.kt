@@ -2,7 +2,6 @@ package com.doudizhu.game.ui
 
 import android.content.Context
 import android.graphics.*
-import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.VibrationEffect
@@ -23,7 +22,6 @@ import com.doudizhu.game.net.ProfileStore
 import com.doudizhu.game.net.SeatNetStat
 import com.doudizhu.game.net.SeatView
 import com.doudizhu.game.state.GamePhase
-import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -168,8 +166,6 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val tableOvalStroke = Color.argb(40, 255, 236, 179)
         // 强调色
         val highlightYellow = 0xFFFFEB3B.toInt()
-        val highlightGlow = 0x30FFEB3B.toInt()
-        val aiHighlight = Color.argb(120, 255, 152, 0)
         // 装饰
         val ovalDecor = 0xFF15491A.toInt()
         val highlightWhite = Color.argb(32, 255, 255, 255)
@@ -204,11 +200,6 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private val highlightPaint = Paint().apply {
         isAntiAlias = true; style = Paint.Style.STROKE; strokeWidth = 8f
         color = Palette.highlightYellow
-    }
-    /** 高亮发光效果 */
-    private val glowPaint = Paint().apply {
-        isAntiAlias = true; style = Paint.Style.FILL
-        color = Palette.highlightGlow
     }
 
     // ====== 缓存的装饰画笔（避免每帧分配 Paint 对象） ======
@@ -253,9 +244,6 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private val modeIconPath = Path()
     /** 错误提示弹窗背景（深红半透明圆角底） */
     private val errBgPaint = Paint().apply { color = Palette.errFill; style = Paint.Style.FILL }
-    private val aiHighlightPaint = Paint().apply {
-        color = Palette.aiHighlight; style = Paint.Style.FILL
-    }
     private val modalDimPaint = Paint().apply { color = Palette.dimFill; style = Paint.Style.FILL }
     private val panelPaint = Paint().apply { color = Palette.glassFill; style = Paint.Style.FILL }
     private val panelBorderPaint = Paint().apply {
@@ -276,32 +264,21 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         Color.parseColor("#1E67C8"), Color.parseColor("#0C3E86"),
         Shader.TileMode.CLAMP
     )
-    /** 按钮顶部光泽渐变 */
-    private val buttonGlossPaint = Paint().apply { isAntiAlias = true; style = Paint.Style.FILL }
     /** 按钮描边 */
     private val buttonStrokePaint = Paint().apply {
         isAntiAlias = true; style = Paint.Style.STROKE; strokeWidth = 2f
         color = Color.argb(70, 255, 255, 255)
     }
-    /** 文字投影画笔（柔和阴影，提升可读性与层次） */
-    private val textShadowPaint = Paint().apply {
-        isAntiAlias = true; color = Color.argb(90, 0, 0, 0)
-    }
     /** 桌面柔光（中央椭圆径向渐变） */
     private var tableGlow: RadialGradient? = null
-    private var tableGlowKey = ""
     /** 选中牌的金色光晕 */
     private val selectGlowPaint = Paint().apply { isAntiAlias = true; style = Paint.Style.FILL }
-    /** 回合呼吸光晕（径向渐变缓存） */
-    private val breathGlowPaint = Paint().apply { isAntiAlias = true; style = Paint.Style.FILL }
     /** 结算横幅底漆（描边画笔会改色，故显式指定白色，避免继承残留色） */
     private val bannerPaint = Paint().apply { isAntiAlias = true; style = Paint.Style.FILL; color = Color.WHITE }
     private val bannerStrokePaint = Paint().apply {
         isAntiAlias = true; style = Paint.Style.STROKE; strokeWidth = 3f
         color = Palette.bannerStroke
     }
-    /** 面板头部条带 */
-    private val panelHeaderPaint = Paint().apply { isAntiAlias = true; style = Paint.Style.FILL }
     /** 背景渐变缓存（仅尺寸变化时重建） */
     private var bgGradient: LinearGradient? = null
     private var bgGradientW = 0f
@@ -328,10 +305,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private var vignetteKey = ""
     private val vignettePaint = Paint().apply { isAntiAlias = false; style = Paint.Style.FILL; isDither = true }
 
-    // ====== 新增：呼吸光晕/「不出」气泡/花色符号所需状态与画笔 ======
-    /** 回合呼吸光晕 shader 缓存（半径/alpha 量化后按需重建，避免每帧分配） */
-    private var breathGlowShader: RadialGradient? = null
-    private var breathGlowKey = ""
+    // ====== 新增：「不出」气泡/花色符号所需状态与画笔 ======
     /** 复用矩形（避免逐帧 new RectF 产生 GC 压力） */
     private val scratchRect = RectF()
     /** 选中金色光晕 shader 缓存（按量化 alpha 重建，稳态选中不重建） */
@@ -602,8 +576,6 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         onlineProfileAvatar = avatar
         refresh()
     }
-
-    fun getLocalProfileName(): String = onlineProfileName
 
     fun setOnlineLobby(state: LobbyState) {
         onlineLobby = state
@@ -1380,22 +1352,6 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         refresh()
     }
 
-    /** 滑动：切换经过的牌的选中状态（滑到已选牌则取消） */
-    private fun toggleCardFromTouch(touchX: Float, touchY: Float) {
-        val idx = hitTestCard(touchX, touchY)
-        if (idx < 0) return
-        if (idx == lastDragCardIndex) return
-        lastDragCardIndex = idx
-        if (idx in gameEngine.selectedCardIndices) {
-            gameEngine.selectedCardIndices.remove(idx)
-            sfx { it.tapDeselect() }
-        } else {
-            gameEngine.selectedCardIndices.add(idx)
-            sfx { it.tapSelect() }
-        }
-        refresh()
-    }
-
     /**
      * 滑动选牌（优化版）：把从上一触点 (lastDragX,lastDragY) 到当前触点 (x,y) 的线段
      * 穿过的所有手牌都切换一次（每张在本次连续滑动内只切换一次，由 dragHandled 去重）。
@@ -1963,43 +1919,11 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private fun drawAIPlayer(canvas: Canvas, playerIndex: Int, centerX: Float, topY: Float) {
         val player = gameEngine.players[playerIndex]
         val sm = gameEngine.stateMachine
-        val isCurrentTurn = sm.currentPlayerIndex == playerIndex && sm.phase == GamePhase.PLAYING
 
         // 信息面板（尺寸随 uiScale 缩放）
         val panelW = aiPanelW
         val panelH = aiPanelH
         val panelX = centerX - panelW / 2
-
-        // 当前回合：呼吸光晕（正弦波；颜色/透明度每帧变化无法缓存 shader，
-        // 但只在"半径+色标"真正变化时才重建对象——量化到 4px/6 alpha 步进，分配降为约 1/8 频率）
-        if (isCurrentTurn) {
-            val breathe = ((sin(System.currentTimeMillis() / 550.0 * PI) + 1.0) / 2.0).toFloat()   // 0..1
-            val glowR = 16f + breathe * 10f
-            val quantR = ((glowR / 4f).toInt() * 4f).coerceAtLeast(4f)   // 外扩半径量化（随呼吸真正变化）
-            val innerA = ((70 + breathe * 60).toInt() / 6) * 6           // alpha 量化
-            // 两个 AI 面板坐标相同，shader 按形状参数缓存即可跨玩家复用；
-            // 中心点取面板几何中心（panelW/panelH 为常量），故 key 不含位置信息
-            val glowKey = "${quantR.toInt()}_$innerA"
-            if (breathGlowKey != glowKey) {
-                // Shader 没有公开的可调用的释放方法（native 资源由 Finalizer/WeakReference 自动回收），
-                // 直接丢弃旧引用即可，无需（也不能）调用 release()
-                breathGlowShader = RadialGradient(
-                    panelW / 2f, panelH / 2f, max(panelW * 0.62f, quantR * 2.2f),
-                    Color.argb(innerA, 255, 213, 79),
-                    Color.TRANSPARENT,
-                    Shader.TileMode.CLAMP
-                )
-                breathGlowKey = glowKey
-            }
-            // 用画布平移把"以原点为中心"的缓存渐变对准本面板中心，避免每帧重建 shader
-            canvas.save()
-            canvas.translate(centerX - panelW / 2f, topY)
-            breathGlowPaint.shader = breathGlowShader
-            scratchRect.set(-glowR, -glowR, panelW + glowR, panelH + glowR)
-            canvas.drawRoundRect(scratchRect, 30f, 30f, breathGlowPaint)
-            breathGlowPaint.shader = null
-            canvas.restore()
-        }
 
         // 信息面板：柔和投影 + 深色渐变玻璃底（aiPanelShader 已在 recalcSizes 按面板高度缓存） + 细描边
         aiInfoPaint.color = Palette.glassDrop
@@ -2025,9 +1949,10 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val s = uiScale
         textPaint.textAlign = Paint.Align.CENTER
         val roleText = if (player.role == com.doudizhu.game.model.PlayerRole.LANDLORD) "地主" else "农民"
-        val avatarR = 40f * s
-        val avatarCx = panelX + 72f * s
-        val avatarCy = topY + 70f * s
+        // 头像占据左列几乎全部可用空间（仅留出下方名字行与少量边距）：直径 132×uiScale
+        val avatarR = 66f * s
+        val avatarCx = panelX + 74f * s
+        val avatarCy = topY + 74f * s
         // 联机使用各座位同步的头像；单机 AI 使用与联机 AI 座位相同的默认圆形头像（首字占位）
         val avatarBmp = if (onlineGameActive) decodeAvatarCached(onlineGameAvatars.getOrNull(playerIndex)) else null
         drawAvatarCircle(canvas, avatarBmp, avatarCx, avatarCy, avatarR, player.name)
@@ -2035,8 +1960,8 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         // 玩家名字：头像正下方居中
         textPaint.textSize = 25f * s
         textPaint.color = Color.WHITE
-        val shownName = ellipsize(player.name.ifBlank { "玩家" }, textPaint, 136f * s)
-        canvas.drawText(shownName, avatarCx, topY + 136f * s, textPaint)
+        val shownName = ellipsize(player.name.ifBlank { "玩家" }, textPaint, 132f * s)
+        canvas.drawText(shownName, avatarCx, topY + 164f * s, textPaint)
 
         // 右列：身份 / 张数 / 网络（单机 AI 显示 AI）
         val rx = centerX + 65f * s
@@ -4082,14 +4007,16 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     }
 
     private fun drawNetQuality(canvas: Canvas, cx: Float, cy: Float, stat: SeatNetStat?,
-                               isAI: Boolean, compact: Boolean, sc: Float = uiScale) {
+                               isAI: Boolean, compact: Boolean, sc: Float = uiScale,
+                               alignLeft: Boolean = false) {
         val s = sc
         onlineSmallPaint.textAlign = Paint.Align.LEFT
         onlineSmallPaint.textSize = (if (compact) 22f else 24f) * s
         if (isAI || stat == null) {
-            onlineSmallPaint.textAlign = Paint.Align.CENTER
+            onlineSmallPaint.textAlign = if (alignLeft) Paint.Align.LEFT else Paint.Align.CENTER
             onlineSmallPaint.color = Color.parseColor("#90A4AE")
             canvas.drawText("AI", cx, cy + 8f * s, onlineSmallPaint)
+            if (alignLeft) onlineSmallPaint.textAlign = Paint.Align.CENTER
             return
         }
         val label = if (!stat.valid) "重连中" else "${stat.rttMs}ms ${stat.lossPct}%"
@@ -4098,7 +4025,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val barGap = 3f * s
         val barsW = barW * 4f + barGap * 3f
         val totalW = barsW + 6f * s + tw
-        val startX = cx - totalW / 2f
+        val startX = if (alignLeft) cx else cx - totalW / 2f
         val maxH = (if (compact) 13f else 16f) * s
         val bottom = cy + 8f * s
         val filled = netQualityBars(stat)
@@ -4115,16 +4042,28 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         onlineSmallPaint.textAlign = Paint.Align.CENTER
     }
 
+    /** 联机对局左下角本机信息：无底框，头像在左、名字与网络质量在右侧上下两行并统一左对齐；
+     *  悬浮在手牌左上方（与 drawHumanHand 的 baseY 对齐留白），不遮挡牌面。 */
     private fun drawOnlineSelfChip(canvas: Canvas) {
         val s = uiScale
-        val cy = 44f * s
-        drawAvatarCircle(canvas, onlineProfileAvatar, 46f * s, cy, 26f * s, onlineProfileName)
-        onlineSmallPaint.textAlign = Paint.Align.LEFT
-        onlineSmallPaint.textSize = 24f * s
-        onlineSmallPaint.color = Color.WHITE
-        canvas.drawText(ellipsize(onlineProfileName, onlineSmallPaint, 130f * s), 80f * s, 38f * s, onlineSmallPaint)
-        onlineSmallPaint.textAlign = Paint.Align.CENTER
-        drawNetQuality(canvas, 80f * s + 68f * s, 58f * s, onlineGameStats.getOrNull(0), false, true)
+        val handTop = screenHeight - cardH - 40f
+        val cy = handTop - 46f * s
+        val x0 = 24f * s
+        val avatarR = 32f * s
+        val avatarCx = x0 + avatarR
+        val textX = x0 + avatarR * 2f + 12f * s
+        drawAvatarCircle(canvas, onlineProfileAvatar, avatarCx, cy, avatarR, onlineProfileName)
+
+        // 名字：与网络质量同一左起点（textX），白字 + 轻阴影
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = 24f * s
+        textPaint.color = Color.WHITE
+        val shownName = ellipsize(onlineProfileName.ifBlank { "玩家" }, textPaint, 150f * s)
+        drawTextWithShadow(canvas, shownName, textX, cy - 2f * s, textPaint)
+
+        // 网络质量：左对齐起点，不随文案宽度整体漂移
+        drawNetQuality(canvas, textX, cy + 17f * s, onlineGameStats.getOrNull(0), false, true, s, true)
+        textPaint.textAlign = Paint.Align.CENTER
     }
 
     private fun ellipsize(text: String, paint: Paint, maxWidth: Float): String {

@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - 主机检测 10s 无心跳/无消息判定掉线并通知上层由大师 AI 临时接管；
  * - 客户端对局中掉线自动携带 roomId+seat+token 重连，主机下发完整快照恢复。
  */
-class OnlineController(context: android.content.Context) {
+class OnlineController {
 
     interface Listener {
         fun onLobbyChanged(state: LobbyState)
@@ -91,7 +91,6 @@ class OnlineController(context: android.content.Context) {
     @Volatile private var clientLobby: LobbyState = LobbyState()
     @Volatile private var clientUdpRunning = false
     @Volatile private var clientUdpGen = -1
-    @Volatile private var clientPingerRunning = false
     @Volatile private var clientLocalName = ""
     @Volatile private var clientLocalAvatar = ""
     private val reconnecting = AtomicBoolean(false)
@@ -169,7 +168,7 @@ class OnlineController(context: android.content.Context) {
                     if (line.isBlank()) continue
                     val msg = try { JSONObject(line) } catch (_: Throwable) { continue }
                     lastSeen = System.currentTimeMillis()
-                    if (role == Role.HOST) onHostMessage(this, msg) else onClientMessage(this, msg)
+                    if (role == Role.HOST) onHostMessage(this, msg) else onClientMessage(msg)
                 }
             } catch (_: Throwable) {
             } finally {
@@ -578,7 +577,6 @@ class OnlineController(context: android.content.Context) {
                     }
                     if (conn.seat in 1..2) leaveSeatOfConnInternal(conn)
                     val token = UUID.randomUUID().toString().replace("-", "").take(16)
-                    val s = hostSeats[target]
                     val newSeat = SeatData(target, conn.name, conn.avatar, true, false)
                     newSeat.token = token
                     newSeat.conn = conn
@@ -664,7 +662,7 @@ class OnlineController(context: android.content.Context) {
                     val packet = DatagramPacket(buf, buf.size)
                     socket.receive(packet)
                     val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
-                    handleHostUdpPacket(gen, socket, packet, text)
+                    handleHostUdpPacket(socket, packet, text)
                 } catch (_: Throwable) {
                     if (gen != sessionGen || role != Role.HOST) break
                 }
@@ -673,7 +671,7 @@ class OnlineController(context: android.content.Context) {
     }
 
     @Synchronized
-    private fun handleHostUdpPacket(gen: Int, socket: DatagramSocket, packet: DatagramPacket, text: String) {
+    private fun handleHostUdpPacket(socket: DatagramSocket, packet: DatagramPacket, text: String) {
         val parts = text.split("|")
         if (parts.isEmpty()) return
         when (parts[0]) {
@@ -1048,7 +1046,7 @@ class OnlineController(context: android.content.Context) {
         }
     }
 
-    private fun onClientMessage(conn: ClientConn, msg: JSONObject) {
+    private fun onClientMessage(msg: JSONObject) {
         if (role != Role.CLIENT) return
         val type = msg.optString("t")
         when (type) {

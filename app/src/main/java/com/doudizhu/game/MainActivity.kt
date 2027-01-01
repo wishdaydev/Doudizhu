@@ -2,7 +2,6 @@ package com.doudizhu.game
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -38,7 +37,6 @@ import com.doudizhu.game.net.SeatNetStat
 import com.doudizhu.game.net.SeatView
 import com.doudizhu.game.state.GamePhase
 import com.doudizhu.game.ui.GameSurfaceView
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -393,7 +391,7 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         // 之后的 WindowCompat.setDecorFitsSystemWindows 等调用不会再触发 feature 冲突）
         gameSurfaceView = GameSurfaceView(this)
         profileStore = ProfileStore(this)
-        onlineController = OnlineController(this)
+        onlineController = OnlineController()
 
         // 初始化游戏引擎
         gameEngine = GameEngine()
@@ -1584,7 +1582,7 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             val roundActive = onlineInGame && phase != GamePhase.MENU &&
                 phase != GamePhase.GAME_OVER && phase != GamePhase.SETTLING
             if (roundActive) {
-                toast("对局进行中，左滑/返回不会退出房间；如需退出请点击房间内退出按钮")
+                toast("对局进行中，左滑/返回不会退出房间")
                 return
             }
             // 联机界面/大厅按系统返回：优雅退出联机（关闭房间/离开房间）并回到主界面
