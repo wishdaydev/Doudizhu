@@ -637,6 +637,8 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         onlineNetStats = emptyList()
         onlineStatusText = ""
         onlineGameActive = false
+        // 联机对局结算后最后一手牌会保留展示，退回主界面时必须清空桌面出牌，避免残留
+        clearAllPlayedCards()
         refresh()
         onOnlineUiChanged?.invoke()
     }
@@ -1567,13 +1569,15 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             action == "online_share_v4" -> onOnlineShareRequested?.invoke(false)
             action == "online_share_v6" -> onOnlineShareRequested?.invoke(true)
             action == "to_menu" -> {
+                // 返回主界面：单机与联机都在入口统一清空桌面出牌展示
+                // （结算阶段会保留最后一手牌展示，不清会在主界面残留）
+                clearAllPlayedCards()
                 if (onlineGameActive || gameEngine.onlineRole != com.doudizhu.game.logic.OnlineRole.NONE) {
                     hapticActionConfirm()
                     onOnlineExitRequested?.invoke()
                     exitOnlineToMenu()
                     return
                 }
-                clearAllPlayedCards()
                 // 返回主界面：同样作废在途的地主弹窗，防止旧回调串场触发新对局状态切换
                 landlordPopupText = ""
                 onLandlordPopupDismiss = null
@@ -3378,9 +3382,9 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val s = uiScale
         onlineHeader(canvas, "联机对战", "返回主界面", "online_back", target)
 
-        // 统计面板
+        // 个人信息 + 战绩面板（抬头为头像名字，下方两行统计）
         val panelW = minOf(screenWidth - 80f * s, 980f * s)
-        val panelH = 130f * s
+        val panelH = 216f * s
         val px = (screenWidth - panelW) / 2f
         val py = 132f * s
         onlinePanelPaint.color = Color.argb(150, 10, 30, 16)
@@ -3390,6 +3394,24 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         onlineBorderPaint.strokeWidth = 2f
         canvas.drawRoundRect(scratchRect, 18f, 18f, onlineBorderPaint)
 
+        // 面板抬头：个人资料（左名字、右头像，整体居中对齐），点击名字或头像弹出资料修改
+        val headCy = py + 58f * s
+        val avatarR = 44f * s
+        val headGap = 18f * s
+        onlineTextPaint.textSize = 40f * s
+        onlineTextPaint.color = Color.WHITE
+        val shownName = ellipsize(onlineProfileName.ifBlank { "玩家" }, onlineTextPaint,
+            minOf(panelW - 80f * s - avatarR * 2f - headGap, 360f * s))
+        val nameW = onlineTextPaint.measureText(shownName)
+        val headW = nameW + headGap + avatarR * 2f
+        val headX = screenWidth / 2f - headW / 2f
+        drawTextWithShadow(canvas, shownName, headX + nameW / 2f, headCy + 40f * s * 0.35f, onlineTextPaint)
+        val avatarCx = headX + nameW + headGap + avatarR
+        drawAvatarCircle(canvas, onlineProfileAvatar, avatarCx, headCy, avatarR, onlineProfileName)
+        val headHitRect = RectF(headX - 14f * s, headCy - avatarR - 6f * s,
+            avatarCx + avatarR + 14f * s, headCy + avatarR + 6f * s)
+        target.add(ButtonRect("online_profile", headHitRect, 0, 0, "online_profile"))
+
         val st = onlineStat
         val rate = if (st.games > 0) st.wins * 100.0 / st.games else 0.0
         val ldRate = if (st.landlordGames > 0) st.landlordWins * 100.0 / st.landlordGames else 0.0
@@ -3397,10 +3419,10 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         onlineSmallPaint.textSize = 30f * s
         onlineSmallPaint.color = Palette.gold
         canvas.drawText("总积分: ${st.score}    总胜率: ${st.wins}/${st.games} (${"%.0f".format(rate)}%)",
-            screenWidth / 2f, py + 54f * s, onlineSmallPaint)
+            screenWidth / 2f, py + 152f * s, onlineSmallPaint)
         onlineSmallPaint.color = Palette.textLightGray
         canvas.drawText("地主胜率: ${st.landlordWins}/${st.landlordGames} (${"%.0f".format(ldRate)}%)    农民胜率: ${st.farmerWins}/${st.farmerGames} (${"%.0f".format(fmRate)}%)",
-            screenWidth / 2f, py + 98f * s, onlineSmallPaint)
+            screenWidth / 2f, py + 194f * s, onlineSmallPaint)
 
         // 创建 / 加入 房间
         val btnW = minOf(380f * s, (screenWidth - 200f * s) / 2f)
@@ -3409,30 +3431,6 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val totalW = btnW * 2f + gap
         val startX = (screenWidth - totalW) / 2f
         val y = screenHeight / 2f + 10f * s
-
-        // 个人资料（先名字、再头像）：置于创建/加入按钮上方居中，无背景框，
-        // 尺寸按统计面板与按钮之间的空余高度自适应放大，点击名字或头像弹出资料修改
-        val areaTop = py + panelH + 14f * s
-        val areaBottom = y - 16f * s
-        val areaH = (areaBottom - areaTop).coerceAtLeast(90f * s)
-        val nameSize = (areaH * 0.24f).coerceIn(24f * s, 60f * s)
-        val nameGap = 12f * s
-        val avatarR = ((areaH - nameSize * 1.25f - nameGap) / 2f).coerceIn(30f * s, 130f * s)
-        val blockH = nameSize * 1.25f + nameGap + avatarR * 2f
-        val blockTop = (areaTop + (areaH - blockH) / 2f).coerceAtLeast(areaTop)
-        val centerX = screenWidth / 2f
-        onlineTextPaint.textSize = nameSize
-        onlineTextPaint.color = Color.WHITE
-        val shownName = ellipsize(onlineProfileName.ifBlank { "玩家" }, onlineTextPaint,
-            minOf(screenWidth - 120f * s, 560f * s))
-        drawTextWithShadow(canvas, shownName, centerX, blockTop + nameSize * 0.98f, onlineTextPaint)
-        val avatarCy = blockTop + nameSize * 1.25f + nameGap + avatarR
-        drawAvatarCircle(canvas, onlineProfileAvatar, centerX, avatarCy, avatarR, onlineProfileName)
-        // 点击区域：完整包住名字与头像（两者均触发资料修改弹窗）
-        val hitW = maxOf(onlineTextPaint.measureText(shownName), avatarR * 2f) + 32f * s
-        val hitRect = RectF(centerX - hitW / 2f, blockTop - 6f * s,
-            centerX + hitW / 2f, avatarCy + avatarR + 6f * s)
-        target.add(ButtonRect("online_profile", hitRect, 0, 0, "online_profile"))
 
         addOnlineButton(canvas, target, "创建房间", startX, y, btnW, btnH,
             Palette.btnGreen, Palette.btnGreenDark, "online_create", 56f * s)

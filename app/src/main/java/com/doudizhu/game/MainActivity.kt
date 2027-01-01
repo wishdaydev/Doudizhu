@@ -1571,7 +1571,17 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (::gameSurfaceView.isInitialized && gameSurfaceView.isOnlineScreenActive()) {
-            // 联机界面/对局中按系统返回：优雅退出联机（关闭房间/离开房间）并回到主界面
+            // 联机对局进行中，全面屏侧滑/系统返回手势极易误触：
+            // 直接退出会掉线并解散/离开房间，这里拦截并提示改用房间内的退出入口；
+            // 对局已结束（结算展示）以及大厅/等待界面仍允许返回退出。
+            val phase = gameEngine.stateMachine.phase
+            val roundActive = onlineInGame && phase != GamePhase.MENU &&
+                phase != GamePhase.GAME_OVER && phase != GamePhase.SETTLING
+            if (roundActive) {
+                toast("对局进行中，左滑/返回不会退出房间；如需退出请点击房间内退出按钮")
+                return
+            }
+            // 联机界面/大厅按系统返回：优雅退出联机（关闭房间/离开房间）并回到主界面
             exitOnline()
             gameSurfaceView.exitOnlineToMenu()
             return
