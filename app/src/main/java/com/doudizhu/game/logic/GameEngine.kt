@@ -6,6 +6,7 @@ import com.doudizhu.game.model.CardType
 import com.doudizhu.game.model.Difficulty
 import com.doudizhu.game.model.Player
 import com.doudizhu.game.model.PlayerRole
+import com.doudizhu.game.model.Suit
 import com.doudizhu.game.model.createDeck
 import com.doudizhu.game.state.GamePhase
 import com.doudizhu.game.state.GameStateMachine
@@ -140,7 +141,7 @@ class GameEngine {
         return !p.isHuman
     }
 
-    /** 联机主机为当前对局指定的首位叫分（由 startNewGame 预先随机，便于开局快照同步给所有客户端） */
+    /** 联机主机为当前对局指定的首位叫分（发牌后按「方块3 持有者」确定，便于开局快照同步给所有客户端） */
     private var pendingFirstBidder = -1
 
     fun getPendingFirstBidder(): Int = pendingFirstBidder
@@ -209,14 +210,14 @@ class GameEngine {
         // 重置计分
         stateMachine.currentBidScore = 0
 
-        // 联机主机：开局前先确定首位叫分，便于开局快照同步
-        pendingFirstBidder = if (onlineRole == OnlineRole.HOST) (0..2).random() else -1
-
         // 初始化状态机
         stateMachine.startDealing()
 
         // 洗牌发牌
         dealCards()
+
+        // 首位叫分：拿到方块3的玩家先叫；若方块3在底牌则随机选择一名玩家（单机与联机主机一致；联机客户端以主机下发为准）
+        pendingFirstBidder = firstBidderByDiamondThree()
 
         // 通知UI发牌完成（由UI触发 3 秒手牌展示动画，动画结束后再进入叫分阶段）
         callback?.onDealingComplete()
@@ -237,15 +238,24 @@ class GameEngine {
 
     /**
      * 决定首个叫分玩家并进入 BIDDING 阶段（在开局手牌展示动画结束后由 UI 调用）。
-     * 本方法只做「随机选人 + 状态机置为叫分」，**不立即开始叫分**：由 UI 先用与
+     * 规则：拿到方块3的玩家首先叫分（方块3在底牌时随机选择）；联机客户端使用主机下发的首位。
+     * 本方法只做「确定首叫 + 状态机置为叫分」，**不立即开始叫分**：由 UI 先用与
      * 「xx成为地主」相同的中央提示框展示「xx开始叫地主」，保持 1s 关闭后再调用
      * [beginBiddingAfterFirstBidderPopup] 正式进入叫分流程。
      * @return 首个叫分玩家索引（0=人类 / 1=电脑A / 2=电脑B）
      */
     fun prepareFirstBidder(): Int {
-        val firstBidder = if (pendingFirstBidder in 0..2) pendingFirstBidder else (0..2).random()
+        val firstBidder = if (pendingFirstBidder in 0..2) pendingFirstBidder else firstBidderByDiamondThree()
         stateMachine.startBidding(firstBidder)
         return firstBidder
+    }
+
+    /** 取手牌中持有方块3的座位；若方块3在底牌（无人持有）则随机选择一名玩家 */
+    private fun firstBidderByDiamondThree(): Int {
+        for (i in 0..2) {
+            if (players[i].handCards.any { it.suit == Suit.DIAMOND && it.rank == 3 }) return i
+        }
+        return (0..2).random()
     }
 
     /**

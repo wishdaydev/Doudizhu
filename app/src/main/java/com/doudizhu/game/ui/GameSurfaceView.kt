@@ -2019,43 +2019,39 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         scratchRect.set(panelX, topY, panelX + panelW, topY + panelH)
         canvas.drawRoundRect(scratchRect, 18f, 18f, cardBorderPaint)
 
+        // 左上 / 右上玩家信息面板：单机普通、大师与联机统一同一套布局：
+        // 左列：圆形头像在上、玩家名字居中在头像下方（超长省略）；
+        // 右列：身份、剩余张数、网络质量（单机 AI 与联机 AI 座位同样显示 "AI"）。
+        val s = uiScale
         textPaint.textAlign = Paint.Align.CENTER
         val roleText = if (player.role == com.doudizhu.game.model.PlayerRole.LANDLORD) "地主" else "农民"
-        if (onlineGameActive) {
-            // 联机：面板左侧显示头像，右侧依次显示身份/张数/名字/实时延迟丢包
-            val av = decodeAvatarCached(onlineGameAvatars.getOrNull(playerIndex))
-            drawAvatarCircle(canvas, av, panelX + 54f * uiScale, topY + panelH / 2f, 34f * uiScale, player.name)
-            val tx = centerX + 28f * uiScale
-            textPaint.textSize = 38f * uiScale
-            textPaint.color = if (player.role == com.doudizhu.game.model.PlayerRole.LANDLORD)
-                Palette.gold else Palette.textGreen
-            canvas.drawText(roleText, tx, topY + 42f * uiScale, textPaint)
-            textPaint.textSize = 36f * uiScale
-            textPaint.color = Palette.gold
-            canvas.drawText("${player.cardCount}张", tx, topY + 82f * uiScale, textPaint)
-            textPaint.textSize = 28f * uiScale
-            textPaint.color = Palette.textLightGray
-            val name = ellipsize(player.name, textPaint, panelW - 120f * uiScale)
-            canvas.drawText(name, tx, topY + 118f * uiScale, textPaint)
-            val pStat = onlineGameStats.getOrNull(playerIndex)
-            drawNetQuality(canvas, tx, topY + 143f * uiScale, pStat, pStat?.isAI ?: false, true)
-        } else {
-            // 角色（身份：地主/农民）移到顶部，字号用原名称的 50f，颜色保持不变
-            textPaint.textSize = 50f * uiScale
-            textPaint.color = if (player.role == com.doudizhu.game.model.PlayerRole.LANDLORD)
-                Palette.gold else Palette.textGreen
-            canvas.drawText(roleText, centerX, topY + 55f * uiScale, textPaint)
+        val avatarR = 40f * s
+        val avatarCx = panelX + 72f * s
+        val avatarCy = topY + 70f * s
+        // 联机使用各座位同步的头像；单机 AI 使用与联机 AI 座位相同的默认圆形头像（首字占位）
+        val avatarBmp = if (onlineGameActive) decodeAvatarCached(onlineGameAvatars.getOrNull(playerIndex)) else null
+        drawAvatarCircle(canvas, avatarBmp, avatarCx, avatarCy, avatarR, player.name)
 
-            // 剩余张数（放大2.5倍: 30*2.5=75 -> 用50f）
-            textPaint.textSize = 46f * uiScale
-            textPaint.color = Palette.gold
-            canvas.drawText("${player.cardCount}张", centerX, topY + 110f * uiScale, textPaint)
+        // 玩家名字：头像正下方居中
+        textPaint.textSize = 25f * s
+        textPaint.color = Color.WHITE
+        val shownName = ellipsize(player.name.ifBlank { "玩家" }, textPaint, 136f * s)
+        canvas.drawText(shownName, avatarCx, topY + 136f * s, textPaint)
 
-            // 名称（电脑A/电脑B）移到底部，字号用原角色的 38f，颜色改为灰白色
-            textPaint.textSize = 38f * uiScale
-            textPaint.color = Palette.textLightGray
-            canvas.drawText(player.name, centerX, topY + 160f * uiScale, textPaint)
-        }
+        // 右列：身份 / 张数 / 网络（单机 AI 显示 AI）
+        val rx = centerX + 65f * s
+        textPaint.textSize = 34f * s
+        textPaint.color = if (player.role == com.doudizhu.game.model.PlayerRole.LANDLORD)
+            Palette.gold else Palette.textGreen
+        canvas.drawText(roleText, rx, topY + 56f * s, textPaint)
+
+        textPaint.textSize = 36f * s
+        textPaint.color = Palette.gold
+        canvas.drawText("${player.cardCount}张", rx, topY + 106f * s, textPaint)
+
+        val pStat = if (onlineGameActive) onlineGameStats.getOrNull(playerIndex) else null
+        val isAiSeat = if (onlineGameActive) (pStat?.isAI ?: false) else true
+        drawNetQuality(canvas, rx, topY + 136f * s, pStat, isAiSeat, true)
 
         // 牌背扇形（放大2倍）：结算/结束时由正面剩余牌占据该位置，不再画牌背
         if (sm.phase != GamePhase.SETTLING && sm.phase != GamePhase.GAME_OVER) {
@@ -2707,41 +2703,41 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             } else if (settingsOpen) {
                     drawSettingsWindow(canvas, target, showButtons = true)
                 } else {
-                    // 主界面模式选择：使用基于原始屏幕比例的独立缩放 ms（不套用游戏内 uiScale 的 0.85 下限），
-                    // 720p / 4:3 / 小屏按真实比例整体缩放，避免三张卡片被强行放大而挤压或溢出屏幕。
-                    // 卡片内部文字再由 addModeButton 按实际宽高二次自适应，超长数值也不会被裁切。
+                    // 主界面模式选择（方案 A：数据仪表化）：
+                    // 独立按原始屏幕比例缩放 ms（不套用游戏内 uiScale 的 0.85 下限），卡片更方正（540×360）。
+                    // 卡片内部再由 addModeButton 按实际宽高二次自适应，窄屏/超长数值也不会溢出。
                     val ms = minOf(screenWidth / 1920f, screenHeight / 1080f).coerceIn(0.42f, 1.8f)
                     val marginX = 40f * ms
-                    val dGap = 96f * ms                 // 原 gap(48) 的两倍，与设计稿一致
-                    val idealW = 700f * ms
-                    val idealH = 308f * ms
+                    val dGap = 64f * ms
+                    val idealW = 540f * ms
+                    val idealH = 392f * ms
                     val threeW = (screenWidth - 2f * marginX - 2f * dGap) / 3f
-                    modeNamePaint.textSize = 66f * ms
                     if (threeW >= 230f * ms) {
                         val dW = minOf(idealW, threeW)
                         val dH = idealH
                         val horizTotal = dW * 3f + dGap * 2f
                         val startX = (screenWidth - horizTotal) / 2f
-                        val y = screenHeight / 2f - dH / 2f
-                        canvas.drawText("请选择模式", screenWidth / 2f, y - 40f * ms, modeNamePaint)
+                        // 整体略上移（重心 47%），下方不再大片空旷
+                        val y = screenHeight * 0.47f - dH / 2f
+                        drawMenuTitle(canvas, y, ms)
                         addModeButton(canvas, target, Difficulty.NORMAL, startX, y, dW, dH, Palette.modeNormalAccent, "start_normal", ms)
                         addModeButton(canvas, target, Difficulty.MASTER, startX + dW + dGap, y, dW, dH, Palette.modeMasterAccent, "start_master", ms)
                         addModeButton(canvas, target, Difficulty.NORMAL, startX + (dW + dGap) * 2f, y, dW, dH, Palette.modeOnlineAccent, "start_online", ms)
                     } else {
-                        // 极窄屏兜底：竖排并按可用高度自适应行高（不再强制最小行高，避免总高溢出屏幕）
+                        // 极窄屏兜底：竖排并按可用高度自适应行高（不强制最小行高，避免总高溢出屏幕）
                         val dW = minOf(idealW, screenWidth - 2f * marginX)
-                        val titleBlockH = 66f * ms * 1.4f
-                        val availH = screenHeight - 2f * (22f * ms) - titleBlockH
-                        val rowH = minOf(idealH, ((availH - 2f * dGap) / 3f).coerceAtLeast(70f * ms))
+                        val titleBlockH = 144f * ms
+                        val availH = screenHeight - 2f * (16f * ms) - titleBlockH
+                        val rowH = minOf(idealH, ((availH - 2f * dGap) / 3f).coerceAtLeast(80f * ms))
                         val x = (screenWidth - dW) / 2f
                         val totalH = rowH * 3f + dGap * 2f
-                        val startY = (screenHeight - totalH) / 2f + 8f * ms
-                        canvas.drawText("请选择模式", screenWidth / 2f, startY - 24f * ms, modeNamePaint)
+                        val startY = (screenHeight - totalH + titleBlockH) / 2f
+                        drawMenuTitle(canvas, startY, ms)
                         addModeButton(canvas, target, Difficulty.NORMAL, x, startY, dW, rowH, Palette.modeNormalAccent, "start_normal", ms)
                         addModeButton(canvas, target, Difficulty.MASTER, x, startY + rowH + dGap, dW, rowH, Palette.modeMasterAccent, "start_master", ms)
                         addModeButton(canvas, target, Difficulty.NORMAL, x, startY + (rowH + dGap) * 2f, dW, rowH, Palette.modeOnlineAccent, "start_online", ms)
                     }
-                    // 右下角设置图标
+                    // 右上角设置图标
                     addSettingsButton(canvas, target)
                 }
             }
@@ -3001,6 +2997,35 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
      * 主界面难度按钮（多行）：第 1 行模式名(大/加粗)，第 2、3 行统计(胜率/积分，不加粗)。
      * 点击区域与动作与普通按钮一致；统计与右上角同源 [modeStats]。
      */
+    /** 主界面标题区：主标题「斗地主」（金色带阴影）+ 细金线 + 副标题，位于卡片区上方居中 */
+    private fun drawMenuTitle(canvas: Canvas, cardsTop: Float, ms: Float) {
+        modeNamePaint.textSize = 92f * ms
+        modeNamePaint.color = Palette.gold
+        drawTextWithShadow(canvas, "斗地主", screenWidth / 2f, cardsTop - 86f * ms, modeNamePaint)
+        modeNamePaint.color = Color.WHITE
+        // 金色细线（中间留出小菱形牌花）
+        val lineY = cardsTop - 60f * ms
+        val halfLine = 78f * ms
+        val midGap = 14f * ms
+        modeCardStrokePaint.color = Color.argb(170, 255, 214, 0)
+        modeCardStrokePaint.strokeWidth = 2f * ms
+        canvas.drawLine(screenWidth / 2f - halfLine, lineY, screenWidth / 2f - midGap, lineY, modeCardStrokePaint)
+        canvas.drawLine(screenWidth / 2f + midGap, lineY, screenWidth / 2f + halfLine, lineY, modeCardStrokePaint)
+        val d = 5f * ms
+        modeIconFillPaint.color = Palette.gold
+        modeIconPath.reset()
+        modeIconPath.moveTo(screenWidth / 2f, lineY - d)
+        modeIconPath.lineTo(screenWidth / 2f + d, lineY)
+        modeIconPath.lineTo(screenWidth / 2f, lineY + d)
+        modeIconPath.lineTo(screenWidth / 2f - d, lineY)
+        modeIconPath.close()
+        canvas.drawPath(modeIconPath, modeIconFillPaint)
+        // 副标题
+        modeStatPaint.textSize = 28f * ms
+        modeStatPaint.color = Color.argb(190, 214, 230, 218)
+        canvas.drawText("选择模式 开始对局", screenWidth / 2f, cardsTop - 26f * ms, modeStatPaint)
+    }
+
     private fun addModeButton(
         canvas: Canvas, target: MutableList<ButtonRect>, mode: Difficulty,
         x: Float, y: Float, w: Float, h: Float, accent: Int, action: String, ms: Float
@@ -3010,112 +3035,170 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val isPressed = action == pressedAction
         val s = ms
 
-        // 先取统计数据与文案，并按基准字号测量本卡实际内容宽高，做内部二次自适应：
-        // 卡片尺寸由主界面按屏幕比例分配，这里按实际宽度/高度收缩字号与行高（fs ≤ 1），
-        // 窄卡或 5 位数等超长统计也不会溢出/裁切；常规数据下 fs = 1，保持设计字号。
+        // 设计基准 540×392：按卡片实际宽高与基准的比值整体缩放内部内容（fs ≤ 1），
+        // 卡片小于设计尺寸（窄屏 / 竖排兜底）时等比收缩；常规分辨率 fs = 1。
+        val fs = minOf(1f, w / (540f * s), h / (392f * s)).coerceIn(0.05f, 1f)
+        val v = s * fs
+
+        // 数据与文案
         val stat = if (action == "start_online") onlineStat else (modeStats[mode] ?: ModeStat())
         val rate = if (stat.games > 0) (stat.wins * 100.0 / stat.games) else 0.0
-        val totalRateLine = "总胜率:${stat.wins}/${stat.games} (${"%.0f".format(rate)}%)"
-        val scoreLine = "总积分:${stat.score}"
-        // 分角色子桶胜率：玩家当地主 / 当农民时的胜率（存量无子桶时显示 0/0 (0%)，与总桶一致）
         val ldRate = if (stat.landlordGames > 0) (stat.landlordWins * 100.0 / stat.landlordGames) else 0.0
         val fmRate = if (stat.farmerGames > 0) (stat.farmerWins * 100.0 / stat.farmerGames) else 0.0
-        val landlordLine = "地主胜率:${stat.landlordWins}/${stat.landlordGames} (${"%.0f".format(ldRate)}%)"
-        val farmerLine = "农民胜率:${stat.farmerWins}/${stat.farmerGames} (${"%.0f".format(fmRate)}%)"
+        val scoreValue = stat.score.toString()
+        val rateValue = "${"%.0f".format(rate)}%"
+        val rateSub = "${stat.wins}/${stat.games}"
+        val ldText = "地主胜率 ${"%.0f".format(ldRate)}%"
+        val fmText = "农民胜率 ${"%.0f".format(fmRate)}%"
+        val ldCnt = "${stat.landlordWins}/${stat.landlordGames}"
+        val fmCnt = "${stat.farmerWins}/${stat.farmerGames}"
         val title = when {
             action == "start_online" -> "联机"
             mode == Difficulty.MASTER -> "大师"
             else -> "普通"
         }
-        modeNamePaint.textSize = 66f * s
-        val titleWBase = modeNamePaint.measureText(title)
-        modeStatBoldPaint.textSize = 34f * s * 1.2f
-        val boldW = maxOf(modeStatBoldPaint.measureText(scoreLine), modeStatBoldPaint.measureText(totalRateLine))
-        modeStatPaint.textSize = 34f * s
-        val statW = maxOf(modeStatPaint.measureText(landlordLine), modeStatPaint.measureText(farmerLine))
-        val contentW = maxOf(boldW, statW, titleWBase + 60f * s).coerceAtLeast(1f)
-        val contentH = 284f * s   // 理想内容高：64 + 40×4 + 12×4 + 12
-        val fs = minOf(1f, (w - 28f * s) / contentW, (h - 24f * s) / contentH)
-            .coerceIn(0.05f, 1f)
-        val v = s * fs   // 内部字号 / 行高 / 徽记的最终缩放
 
         // 柔和投影（抬起悬浮、按下贴桌）
-        shadowPaint.color = Color.argb(if (isPressed) 40 else 70, 0, 0, 0)
-        val shOff = if (isPressed) 3f else 6f
+        shadowPaint.color = Color.argb(if (isPressed) 44 else 80, 0, 0, 0)
+        val shOff = if (isPressed) 3f else 7f
+        val cardR = 26f * s
         scratchRect.set(x + 2f, y + shOff, x + w + 2f, y + h + shOff)
-        canvas.drawRoundRect(scratchRect, 22f, 22f, shadowPaint)
+        canvas.drawRoundRect(scratchRect, cardR, cardR, shadowPaint)
 
-        // 玻璃卡底（与联机面板同一套材质：深绿玻璃 + 白描边）
+        // 玻璃卡底
         modeCardFillPaint.shader = null
-        modeCardFillPaint.color = Color.argb(170, 12, 36, 20)
-        canvas.drawRoundRect(rect, 22f, 22f, modeCardFillPaint)
+        modeCardFillPaint.color = Color.argb(176, 10, 32, 18)
+        canvas.drawRoundRect(rect, cardR, cardR, modeCardFillPaint)
 
         // 顶部主题色微光：自上而下渐隐，按下时略亮
         val accentR = Color.red(accent)
         val accentG = Color.green(accent)
         val accentB = Color.blue(accent)
         modeCardFillPaint.shader = LinearGradient(
-            0f, y, 0f, y + h * 0.68f,
-            Color.argb(if (isPressed) 54 else 34, accentR, accentG, accentB),
+            0f, y, 0f, y + h * 0.66f,
+            Color.argb(if (isPressed) 58 else 36, accentR, accentG, accentB),
             Color.argb(0, accentR, accentG, accentB),
             Shader.TileMode.CLAMP
         )
         modeCardFillPaint.color = Color.WHITE
-        canvas.drawRoundRect(rect, 22f, 22f, modeCardFillPaint)
+        canvas.drawRoundRect(rect, cardR, cardR, modeCardFillPaint)
         modeCardFillPaint.shader = null
 
-        // 淡主题纹样水印：大号徽记居中垫底，极低透明度不抢文字
-        drawModeIcon(canvas, action, x + w / 2f, y + h / 2f, h * 0.60f, accent, 18)
+        if (isPressed) canvas.drawRoundRect(rect, cardR, cardR, buttonOverlayPaint)
 
-        if (isPressed) canvas.drawRoundRect(rect, 22f, 22f, buttonOverlayPaint)
+        // 描边：常态白 alpha86，按下时点亮为主题色
+        modeCardStrokePaint.color = if (isPressed) withAlpha(accent, 220) else Color.argb(86, 255, 255, 255)
+        modeCardStrokePaint.strokeWidth = if (isPressed) 2.8f else 2f
+        canvas.drawRoundRect(rect, cardR, cardR, modeCardStrokePaint)
 
-        // 描边：常态白 alpha80，按下时点亮为主题色
-        modeCardStrokePaint.color = if (isPressed) withAlpha(accent, 210) else Color.argb(80, 255, 255, 255)
-        modeCardStrokePaint.strokeWidth = if (isPressed) 2.6f else 2f
-        canvas.drawRoundRect(rect, 22f, 22f, modeCardStrokePaint)
+        // ===== 内部内容（全部按 v 缩放，整体在卡内垂直居中；卡高 392 以容纳角色场次行） =====
+        val blockTop = y + (h - 332f * v) / 2f
+        val barCy = blockTop + 4f * v          // 顶部主题胶囊条
+        val titleCy = blockTop + 68f * v       // 圆形徽章 + 模式名
+        val panelTop = blockTop + 124f * v     // 主数据双面板
+        val panelH = 112f * v
+        val lineY = blockTop + 260f * v        // 分隔线
+        val subCy = blockTop + 288f * v        // 角色胜率行
+        val cntCy = blockTop + 320f * v        // 角色场次行（胜场/总场）
 
-        // 内部文字行高布局随内容缩放 v（= ms × fs）：5 行内容 + 1 段留白，整体在卡片内垂直居中。
-        val nameH = 64f * v
-        val statH = 40f * v                // 汇总行字号放大 1.2 倍，行高同步放大避免与相邻行重叠
-        val lineGap = 12f * v
-        val blankGap = 12f * v             // 总胜率与地主胜率之间的额外空白：分隔「汇总行」与「分角色行」
-        val totalH = nameH + statH * 4f + lineGap * 4f + blankGap
-        val blockTop = y + (h - totalH) / 2f
-        val c0 = blockTop + nameH / 2f                                                     // 模式名
-        val c1 = blockTop + nameH + lineGap + statH / 2f                                   // 总积分
-        val c2 = blockTop + nameH + lineGap + statH + lineGap + statH / 2f                 // 总胜率
-        val c3 = blockTop + nameH + statH * 2f + lineGap * 3f + blankGap + statH / 2f      // 地主胜率（含留白）
-        val c4 = c3 + lineGap + statH                                                      // 农民胜率
+        // 1) 顶部主题胶囊条：一眼区分三种模式
+        val barW = 88f * v
+        val barH = 6f * v
+        scratchRect.set(x + w / 2f - barW / 2f, barCy - barH / 2f,
+            x + w / 2f + barW / 2f, barCy + barH / 2f)
+        modeCardFillPaint.shader = null
+        modeCardFillPaint.color = withAlpha(accent, 220)
+        canvas.drawRoundRect(scratchRect, barH / 2f, barH / 2f, modeCardFillPaint)
 
-        // 模式名：主题色 + 左侧徽记，徽记与文字作为整体水平居中
-        modeNamePaint.textSize = 66f * v
+        // 2) 标题行：圆形徽章底 + 加粗模式名，整体水平居中
+        modeNamePaint.textSize = 72f * v
         modeNamePaint.color = accent
         val titleW = modeNamePaint.measureText(title)
-        val iconSize = 46f * v
-        val iconGap = 14f * v
-        val groupW = iconSize + iconGap + titleW
+        val badgeR = 40f * v
+        val badgeGap = 16f * v
+        val groupW = badgeR * 2f + badgeGap + titleW
         val groupX = x + w / 2f - groupW / 2f
-        drawModeIcon(canvas, action, groupX + iconSize / 2f, c0, iconSize, accent)
-        canvas.drawText(title, groupX + iconSize + iconGap + titleW / 2f, c0 + nameH * 0.32f, modeNamePaint)
-        modeNamePaint.color = Color.WHITE   // 复位：「请选择模式」等标题仍用白色
+        val badgeCx = groupX + badgeR
+        modeCardFillPaint.color = withAlpha(accent, 44)
+        canvas.drawCircle(badgeCx, titleCy, badgeR, modeCardFillPaint)
+        modeCardStrokePaint.color = withAlpha(accent, 150)
+        modeCardStrokePaint.strokeWidth = 1.6f * v
+        canvas.drawCircle(badgeCx, titleCy, badgeR, modeCardStrokePaint)
+        drawModeIcon(canvas, action, badgeCx, titleCy, badgeR * 1.08f, accent)
+        val titleCx = groupX + badgeR * 2f + badgeGap + titleW / 2f
+        drawTextWithShadow(canvas, title, titleCx, titleCy + 72f * v * 0.35f, modeNamePaint)
+        modeNamePaint.color = Color.WHITE   // 复位
 
-        // 分隔线：汇总行（总积分/总胜率）与分角色行之间
-        modeCardStrokePaint.color = Color.argb(42, 255, 255, 255)
-        modeCardStrokePaint.strokeWidth = 1.5f
-        val dividerY = (c2 + c3) / 2f
-        val divInset = minOf(28f * s, w * 0.08f)
-        canvas.drawLine(x + divInset, dividerY, x + w - divInset, dividerY, modeCardStrokePaint)
+        // 3) 主数据双面板：总积分 / 总胜率（数值大、标签小）
+        val padX = 28f * v
+        val panelGap = 16f * v
+        val panelW = (w - padX * 2f - panelGap) / 2f
+        val cxL = x + padX + panelW / 2f
+        val cxR = cxL + panelW + panelGap
+        for (i in 0..1) {
+            val pcx = if (i == 0) cxL else cxR
+            val px0 = x + padX + i * (panelW + panelGap)
+            scratchRect.set(px0, panelTop, px0 + panelW, panelTop + panelH)
+            modeCardFillPaint.color = Color.argb(30, 255, 255, 255)
+            canvas.drawRoundRect(scratchRect, 16f * v, 16f * v, modeCardFillPaint)
+            modeCardStrokePaint.color = withAlpha(accent, 64)
+            modeCardStrokePaint.strokeWidth = 1.2f * v
+            canvas.drawRoundRect(scratchRect, 16f * v, 16f * v, modeCardStrokePaint)
 
-        // 汇总行用金色加粗 + 放大 1.2 倍突出层级；分角色行维持浅灰常规
-        modeStatBoldPaint.color = Palette.gold
-        modeStatBoldPaint.textSize = 34f * v * 1.2f
-        canvas.drawText(scoreLine, x + w / 2f, c1 + statH * 0.32f, modeStatBoldPaint)
-        canvas.drawText(totalRateLine, x + w / 2f, c2 + statH * 0.32f, modeStatBoldPaint)
-        modeStatBoldPaint.textSize = 34f * s   // 复位：分角色行用常规字号
-        modeStatBoldPaint.color = Color.parseColor("#E0E0E0")   // 复位，避免影响其它绘制
-        modeStatPaint.textSize = 34f * v
-        canvas.drawText(landlordLine, x + w / 2f, c3 + statH * 0.32f, modeStatPaint)
-        canvas.drawText(farmerLine, x + w / 2f, c4 + statH * 0.32f, modeStatPaint)
+            val value = if (i == 0) scoreValue else rateValue
+            val label = if (i == 0) "总积分" else "总胜率 $rateSub"
+
+            // 数值：52v 加粗金色；超长自动按面板宽收缩
+            modeStatBoldPaint.color = Palette.gold
+            modeStatBoldPaint.textSize = 52f * v
+            val maxValW = panelW - 18f * v
+            val vw = modeStatBoldPaint.measureText(value)
+            if (vw > maxValW && vw > 0f) modeStatBoldPaint.textSize = 52f * v * maxValW / vw
+            canvas.drawText(value, pcx, panelTop + 62f * v, modeStatBoldPaint)
+
+            // 标签：22v 柔和浅灰；超长自动收缩
+            modeStatPaint.color = Color.argb(200, 214, 230, 218)
+            modeStatPaint.textSize = 22f * v
+            val maxLabW = panelW - 16f * v
+            val lw = modeStatPaint.measureText(label)
+            if (lw > maxLabW && lw > 0f) modeStatPaint.textSize = 22f * v * maxLabW / lw
+            canvas.drawText(label, pcx, panelTop + 94f * v, modeStatPaint)
+        }
+
+        // 4) 分隔线
+        modeCardStrokePaint.color = Color.argb(50, 255, 255, 255)
+        modeCardStrokePaint.strokeWidth = 1.2f * v
+        canvas.drawLine(x + 32f * v, lineY, x + w - 32f * v, lineY, modeCardStrokePaint)
+
+        // 5) 副数据：地主 / 农民胜率，一行两列弱化显示
+        modeStatPaint.color = Color.argb(180, 196, 218, 202)
+        modeStatPaint.textSize = 24f * v
+        val maxSubW = panelW - 6f * v
+        val maxSub = maxOf(modeStatPaint.measureText(ldText), modeStatPaint.measureText(fmText))
+        if (maxSub > maxSubW && maxSub > 0f) modeStatPaint.textSize = 24f * v * maxSubW / maxSub
+        val subBase = subCy + 24f * v * 0.34f
+        canvas.drawText(ldText, cxL, subBase, modeStatPaint)
+        canvas.drawText(fmText, cxR, subBase, modeStatPaint)
+
+        // 6) 角色场次：各自胜率下方居中显示 胜场/总场（弱化小字）
+        modeStatPaint.color = Color.argb(140, 196, 218, 202)
+        modeStatPaint.textSize = 20f * v
+        val maxCntW = panelW - 6f * v
+        val maxCnt = maxOf(modeStatPaint.measureText(ldCnt), modeStatPaint.measureText(fmCnt))
+        if (maxCnt > maxCntW && maxCnt > 0f) modeStatPaint.textSize = 20f * v * maxCntW / maxCnt
+        val cntBase = cntCy + 20f * v * 0.34f
+        canvas.drawText(ldCnt, cxL, cntBase, modeStatPaint)
+        canvas.drawText(fmCnt, cxR, cntBase, modeStatPaint)
+
+        // 两列之间细竖线（覆盖胜率行与场次行）
+        modeCardStrokePaint.color = Color.argb(46, 255, 255, 255)
+        modeCardStrokePaint.strokeWidth = 1f * v
+        canvas.drawLine(x + w / 2f, subCy - 13f * v, x + w / 2f, cntCy + 13f * v, modeCardStrokePaint)
+
+        // 复位共享画笔，避免影响其它绘制
+        modeStatBoldPaint.textSize = 34f * s
+        modeStatBoldPaint.color = Color.parseColor("#E0E0E0")
+        modeStatPaint.textSize = 34f * s
     }
 
     /** 主界面模式卡主题徽记 / 水印：普通=扑克牌、大师=皇冠、联机=双环。
@@ -3170,12 +3253,12 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     }
 
     /** 主界面右下角设置图标（齿轮），位置向左上偏移便于点击；尺寸/边距随 uiScale 缩放 */
+    /** 主界面右上角设置图标（齿轮）：与标题区同行，避免右下角孤立；尺寸/边距随 uiScale 缩放 */
     private fun addSettingsButton(canvas: Canvas, target: MutableList<ButtonRect>) {
         val size = 96f * uiScale
-        val margin = 36f * uiScale
-        val offset = 60f * uiScale   // 向「左上」移动：x 左移、y 上移
-        val x = screenWidth - margin - size - offset
-        val y = screenHeight - margin - size - offset
+        val margin = 30f * uiScale
+        val x = screenWidth - margin - size
+        val y = 22f * uiScale
         val rect = RectF(x, y, x + size, y + size)
         val cx = x + size / 2f
         val cy = y + size / 2f
