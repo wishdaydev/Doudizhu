@@ -18,6 +18,10 @@ import com.doudizhu.game.logic.GameEngine
 import com.doudizhu.game.model.Card
 import com.doudizhu.game.model.CardType
 import com.doudizhu.game.model.Difficulty
+import com.doudizhu.game.net.LobbyState
+import com.doudizhu.game.net.ProfileStore
+import com.doudizhu.game.net.SeatNetStat
+import com.doudizhu.game.net.SeatView
 import com.doudizhu.game.state.GamePhase
 import kotlin.math.PI
 import kotlin.math.cos
@@ -497,6 +501,201 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     /** 当前展示统计所用的难度（可点击右上角普通/大师切换查看） */
     private var displayMode: Difficulty = Difficulty.NORMAL
 
+    // ==================== 联机模式 UI 状态 ====================
+    enum class OnlineScreen { NONE, CHOOSE, HOST, CLIENT }
+
+    var onlineScreen: OnlineScreen = OnlineScreen.NONE
+        private set
+
+    /** 联机统计（与普通/大师同结构：总积分/总胜率/分角色胜率） */
+    private var onlineStat = ModeStat()
+    private var onlineGameActive = false
+
+    /** 大厅状态（主机/客户端）与网络质量（主机座位索引） */
+    private var onlineLobby: LobbyState = LobbyState()
+    private var onlineNetStats: List<SeatNetStat> = emptyList()
+    private var onlineStatusText: String = ""
+
+    /** 个人资料弹窗状态 */
+    private var onlineProfileOpen = false
+    private var onlineProfileName: String = "玩家"
+    private var onlineProfileAvatar: Bitmap? = null
+
+    /** 对局内显示：本地视角（0=自己，1=右，2=左）头像 Base64 与网络质量 */
+    private var onlineGameAvatars: Array<String?> = arrayOfNulls(3)
+    private var onlineGameStats: Array<SeatNetStat> = Array(3) { SeatNetStat(it, -1, 100, false, false) }
+
+    /** 头像 Base64 解码缓存（避免每帧反复解码） */
+    private val avatarCache = HashMap<String, Bitmap?>()
+
+    // 联机 UI 复用绘制对象（避免每帧分配）
+    private val avatarClipPath = Path()
+    private val avatarSrcRect = Rect()
+    private val avatarDstRect = RectF()
+    private val avatarBmpPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isFilterBitmap = true }
+    private val avatarRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val avatarBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val onlinePanelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val onlineBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val onlineBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val onlineTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val onlineSmallPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT
+    }
+
+    // 联机交互回调（由 MainActivity 注入）
+    var onOnlineCreateRoom: (() -> Unit)? = null
+    var onOnlineJoinEntered: (() -> Unit)? = null
+    var onOnlineExitRequested: (() -> Unit)? = null
+    var onOnlineConnectRequested: (() -> Unit)? = null
+    var onOnlineDisconnectRequested: (() -> Unit)? = null
+    var onOnlineSeatClicked: ((Int) -> Unit)? = null
+    var onOnlineStartRequested: (() -> Unit)? = null
+    var onOnlineProfileEditName: (() -> Unit)? = null
+    var onOnlineProfilePickAvatar: (() -> Unit)? = null
+    var onOnlineShareRequested: ((Boolean) -> Unit)? = null
+    var onOnlineRematchRequested: (() -> Unit)? = null
+    var onOnlineUiChanged: (() -> Unit)? = null
+
+    private fun decodeAvatarCached(b64: String?): Bitmap? {
+        if (b64.isNullOrEmpty()) return null
+        if (avatarCache.containsKey(b64)) return avatarCache[b64]
+        if (avatarCache.size > 40) avatarCache.clear()
+        val bmp = ProfileStore.decodeAvatar(b64)
+        avatarCache[b64] = bmp
+        return bmp
+    }
+
+    fun setOnlineStats(score: Int, games: Int, wins: Int,
+                       lg: Int, lw: Int, fg: Int, fw: Int) {
+        onlineStat.score = score; onlineStat.games = games; onlineStat.wins = wins
+        onlineStat.landlordGames = lg; onlineStat.landlordWins = lw
+        onlineStat.farmerGames = fg; onlineStat.farmerWins = fw
+    }
+
+    fun setOnlineGameActive(active: Boolean) {
+        onlineGameActive = active
+        refresh()
+    }
+
+    fun setLocalProfile(name: String, avatar: Bitmap?) {
+        onlineProfileName = name
+        onlineProfileAvatar = avatar
+        refresh()
+    }
+
+    fun getLocalProfileName(): String = onlineProfileName
+
+    fun setOnlineLobby(state: LobbyState) {
+        onlineLobby = state
+        refresh()
+        onOnlineUiChanged?.invoke()
+    }
+
+    fun setOnlineNetStats(stats: List<SeatNetStat>) {
+        onlineNetStats = stats
+        refresh()
+    }
+
+    fun setOnlineStatus(status: String) {
+        onlineStatusText = status
+        refresh()
+    }
+
+    fun setOnlineGameOverlay(active: Boolean, avatarsByView: Array<String?>, statsByView: Array<SeatNetStat>) {
+        onlineGameActive = active
+        onlineGameAvatars = avatarsByView
+        onlineGameStats = statsByView
+        refresh()
+    }
+
+    fun setOnlineGameStatsByView(statsByView: Array<SeatNetStat>) {
+        onlineGameStats = statsByView
+        refresh()
+    }
+
+    fun showOnlineScreen(screen: OnlineScreen) {
+        onlineScreen = screen
+        if (screen == OnlineScreen.CHOOSE) {
+            onlineProfileOpen = false
+            onlineLobby = LobbyState()
+            onlineNetStats = emptyList()
+            onlineStatusText = ""
+        }
+        refresh()
+        onOnlineUiChanged?.invoke()
+    }
+
+    fun exitOnlineToMenu() {
+        onlineScreen = OnlineScreen.NONE
+        onlineProfileOpen = false
+        onlineLobby = LobbyState()
+        onlineNetStats = emptyList()
+        onlineStatusText = ""
+        onlineGameActive = false
+        refresh()
+        onOnlineUiChanged?.invoke()
+    }
+
+    fun openOnlineProfileModal() {
+        onlineProfileOpen = true
+        refresh()
+    }
+
+    fun closeOnlineProfileModal() {
+        onlineProfileOpen = false
+        refresh()
+    }
+
+    fun isJoinInputVisible(): Boolean =
+        onlineScreen == OnlineScreen.CLIENT && gameEngine.stateMachine.phase == GamePhase.MENU &&
+            !onlineLobby.connected
+
+    fun isOnlineScreenActive(): Boolean = onlineScreen != OnlineScreen.NONE
+
+    /** 客户端大厅地址输入框的屏幕矩形（供 Activity 覆盖 EditText 使用，尺寸与绘制保持一致） */
+    fun getJoinInputRect(): RectF {
+        val w = screenWidth.toFloat()
+        val h = screenHeight.toFloat()
+        if (w <= 0f || h <= 0f) return RectF()
+        val seatTop = 112f * uiScale
+        val seatH = 300f * uiScale
+        val y = seatTop + seatH + 34f * uiScale
+        val inputH = 68f * uiScale
+        val inputX = max(30f * uiScale, w * 0.16f)
+        val btnW = 190f * uiScale
+        val rightMargin = 30f * uiScale
+        val inputW = (w - inputX - btnW - 18f * uiScale - rightMargin).coerceAtLeast(180f * uiScale)
+        return RectF(inputX, y, inputX + inputW, y + inputH)
+    }
+
+    /** 新一局开始前清理上一局残留 UI（联机重开 / 客户端收到新开局时调用） */
+    fun prepareNewRoundUi() {
+        cancelPendingRoundFlow()
+        clearAllPlayedCards()
+        gameOverAnimStart = 0L
+        refresh()
+    }
+
+    /** 取消在途的发牌动画结束回调 / 中央弹窗 / 错误提示，防止退出房间或断线重连快照后旧回调串场 */
+    fun cancelPendingRoundFlow() {
+        revealGeneration++
+        isHandReveal = false
+        onRevealComplete = null
+        landlordPopupText = ""
+        onLandlordPopupDismiss = null
+        landlordPopupCloseRunnable?.let { mainHandler.removeCallbacks(it) }
+        landlordPopupCloseRunnable = null
+        errorCloseRunnable?.let { mainHandler.removeCallbacks(it) }
+        errorCloseRunnable = null
+        errorText = ""
+        refresh()
+    }
+
     /** 主界面设置窗口与重置确认状态 */
     private var settingsOpen = false
     private var confirmResetMode: Difficulty? = null
@@ -805,6 +1004,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
      *  动画播完或人类出牌后自动停帧，下一次触摸/状态变化由 refresh 唤醒。 */
     fun shouldKeepDrawing(): Boolean {
         if (!::gameEngine.isInitialized) return isHandReveal || landlordPopupActive()
+        if (onlineScreen != OnlineScreen.NONE && gameEngine.stateMachine.phase == GamePhase.MENU) return true
         if (isHandReveal) return true
         val phase = gameEngine.stateMachine.phase
         // 出牌阶段：呼吸光晕/思考省略号/落桌入场/选中上浮等动画在播时持续刷新
@@ -1303,6 +1503,11 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 sfx { it.confirm() }
             }
             action == "restart" -> {
+                if (onlineGameActive || gameEngine.onlineRole != com.doudizhu.game.logic.OnlineRole.NONE) {
+                    hapticActionConfirm()
+                    onOnlineRematchRequested?.invoke()
+                    return
+                }
                 clearAllPlayedCards()
                 // 重开新局：立即作废在途的「xx成为地主」弹窗（若此刻正处于弹窗 1.5s 等待期）
                 landlordPopupText = ""
@@ -1320,7 +1525,50 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             }
             action == "start_normal" -> startGameAt(Difficulty.NORMAL)
             action == "start_master" -> startGameAt(Difficulty.MASTER)
+            action == "start_online" -> {
+                hapticActionConfirm()
+                showOnlineScreen(OnlineScreen.CHOOSE)
+            }
+            action == "online_back" -> {
+                hapticActionConfirm()
+                onOnlineExitRequested?.invoke()
+                exitOnlineToMenu()
+            }
+            action == "online_room_back" -> {
+                hapticActionConfirm()
+                onOnlineExitRequested?.invoke()
+                showOnlineScreen(OnlineScreen.CHOOSE)
+            }
+            action == "online_create" -> {
+                hapticActionConfirm()
+                showOnlineScreen(OnlineScreen.HOST)
+                onOnlineCreateRoom?.invoke()
+            }
+            action == "online_join" -> {
+                hapticActionConfirm()
+                showOnlineScreen(OnlineScreen.CLIENT)
+                onOnlineJoinEntered?.invoke()
+            }
+            action == "online_connect" -> onOnlineConnectRequested?.invoke()
+            action == "online_disconnect" -> onOnlineDisconnectRequested?.invoke()
+            action == "online_start" -> onOnlineStartRequested?.invoke()
+            action == "online_profile" -> openOnlineProfileModal()
+            action == "online_profile_close" -> closeOnlineProfileModal()
+            action == "online_profile_name" -> onOnlineProfileEditName?.invoke()
+            action == "online_profile_avatar" -> onOnlineProfilePickAvatar?.invoke()
+            action.startsWith("online_seat_") -> {
+                val seat = action.removePrefix("online_seat_").toIntOrNull() ?: return
+                onOnlineSeatClicked?.invoke(seat)
+            }
+            action == "online_share_v4" -> onOnlineShareRequested?.invoke(false)
+            action == "online_share_v6" -> onOnlineShareRequested?.invoke(true)
             action == "to_menu" -> {
+                if (onlineGameActive || gameEngine.onlineRole != com.doudizhu.game.logic.OnlineRole.NONE) {
+                    hapticActionConfirm()
+                    onOnlineExitRequested?.invoke()
+                    exitOnlineToMenu()
+                    return
+                }
                 clearAllPlayedCards()
                 // 返回主界面：同样作废在途的地主弹窗，防止旧回调串场触发新对局状态切换
                 landlordPopupText = ""
@@ -1433,6 +1681,11 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         recalcSizes()
 
         drawBackground(canvas)
+        if (gameEngine.stateMachine.phase == GamePhase.MENU && onlineScreen != OnlineScreen.NONE) {
+            drawOnlineUi(canvas, pendingButtons)
+            currentButtons = pendingButtons
+            return
+        }
         drawTopBar(canvas)
         drawBottomCards(canvas)
 
@@ -1474,6 +1727,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
 
         // 计分显示
         drawStats(canvas)
+        if (onlineGameActive) drawOnlineSelfChip(canvas)
 
         // 结算时显示所有玩家剩余牌（正面）
         if (gameEngine.stateMachine.phase == GamePhase.GAME_OVER || 
@@ -1699,22 +1953,43 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         scratchRect.set(panelX, topY, panelX + panelW, topY + panelH)
         canvas.drawRoundRect(scratchRect, 18f, 18f, cardBorderPaint)
 
-        // 角色（身份：地主/农民）移到顶部，字号用原名称的 50f，颜色保持不变
+        textPaint.textAlign = Paint.Align.CENTER
         val roleText = if (player.role == com.doudizhu.game.model.PlayerRole.LANDLORD) "地主" else "农民"
-        textPaint.textSize = 50f * uiScale
-        textPaint.color = if (player.role == com.doudizhu.game.model.PlayerRole.LANDLORD)
-            Palette.gold else Palette.textGreen
-        canvas.drawText(roleText, centerX, topY + 55f * uiScale, textPaint)
+        if (onlineGameActive) {
+            // 联机：面板左侧显示头像，右侧依次显示身份/张数/名字/实时延迟丢包
+            val av = decodeAvatarCached(onlineGameAvatars.getOrNull(playerIndex))
+            drawAvatarCircle(canvas, av, panelX + 54f * uiScale, topY + panelH / 2f, 34f * uiScale, player.name)
+            val tx = centerX + 28f * uiScale
+            textPaint.textSize = 38f * uiScale
+            textPaint.color = if (player.role == com.doudizhu.game.model.PlayerRole.LANDLORD)
+                Palette.gold else Palette.textGreen
+            canvas.drawText(roleText, tx, topY + 42f * uiScale, textPaint)
+            textPaint.textSize = 36f * uiScale
+            textPaint.color = Palette.gold
+            canvas.drawText("${player.cardCount}张", tx, topY + 82f * uiScale, textPaint)
+            textPaint.textSize = 28f * uiScale
+            textPaint.color = Palette.textLightGray
+            val name = ellipsize(player.name, textPaint, panelW - 120f * uiScale)
+            canvas.drawText(name, tx, topY + 118f * uiScale, textPaint)
+            val pStat = onlineGameStats.getOrNull(playerIndex)
+            drawNetQuality(canvas, tx, topY + 143f * uiScale, pStat, pStat?.isAI ?: false, true)
+        } else {
+            // 角色（身份：地主/农民）移到顶部，字号用原名称的 50f，颜色保持不变
+            textPaint.textSize = 50f * uiScale
+            textPaint.color = if (player.role == com.doudizhu.game.model.PlayerRole.LANDLORD)
+                Palette.gold else Palette.textGreen
+            canvas.drawText(roleText, centerX, topY + 55f * uiScale, textPaint)
 
-        // 剩余张数（放大2.5倍: 30*2.5=75 -> 用50f）
-        textPaint.textSize = 46f * uiScale
-        textPaint.color = Palette.gold
-        canvas.drawText("${player.cardCount}张", centerX, topY + 110f * uiScale, textPaint)
+            // 剩余张数（放大2.5倍: 30*2.5=75 -> 用50f）
+            textPaint.textSize = 46f * uiScale
+            textPaint.color = Palette.gold
+            canvas.drawText("${player.cardCount}张", centerX, topY + 110f * uiScale, textPaint)
 
-        // 名称（电脑A/电脑B）移到底部，字号用原角色的 38f，颜色改为灰白色
-        textPaint.textSize = 38f * uiScale
-        textPaint.color = Palette.textLightGray
-        canvas.drawText(player.name, centerX, topY + 160f * uiScale, textPaint)
+            // 名称（电脑A/电脑B）移到底部，字号用原角色的 38f，颜色改为灰白色
+            textPaint.textSize = 38f * uiScale
+            textPaint.color = Palette.textLightGray
+            canvas.drawText(player.name, centerX, topY + 160f * uiScale, textPaint)
+        }
 
         // 牌背扇形（放大2倍）：结算/结束时由正面剩余牌占据该位置，不再画牌背
         if (sm.phase != GamePhase.SETTLING && sm.phase != GamePhase.GAME_OVER) {
@@ -2370,34 +2645,36 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     // 按钮尺寸随 uiScale 缩放，与游戏内牌面/字体统一（Pad 不再偏小）。
                     // 宽度在出牌按钮 1 倍基础上放宽（+720 而非 +40），以容纳分角色文本行；并预留汇总行加粗 + 放大 1.2 倍后：
                     // 「总胜率:50000/50000 (100%)」这类 5 位数局数（加粗放大后约 660px）不裁切（scale=1 时框宽 700px）
-                    val dW = ((btnW * 2f + 720f) / 2f) * uiScale
-                    val dH = (btnH * 2f + 48f) * uiScale
+                    val marginX = 40f * uiScale
                     val dGap = gap * 2f * uiScale
+                    val dH = (btnH * 2f + 48f) * uiScale
+                    val maxW = 700f * uiScale
                     val normalColor = Palette.btnGreen
                     val normalPressed = Palette.btnGreenDark
                     val masterColor = Palette.rankRed
                     val masterPressed = Palette.btnRedDark
-                    val horizTotal = dW * 2f + dGap
-                    val blockTop = if (horizTotal <= screenWidth) {
-                        screenHeight / 2f - dH / 2f
-                    } else {
-                        (screenHeight - (dH * 2f + dGap)) / 2f
-                    }
-                    // 标题字号与「普通/大师」一致（复用 modeNamePaint：加粗白字、居中），上移距离随 uiScale
-                    canvas.drawText("请选择难度", screenWidth / 2f, blockTop - 60f * uiScale, modeNamePaint)
-                    if (horizTotal <= screenWidth) {
-                        // 横屏：两个按钮左右居中
+                    val onlineColor = Palette.btnBlue
+                    val onlinePressed = Palette.btnBlueDark
+                    val threeW = (screenWidth - 2f * marginX - 2f * dGap) / 3f
+                    if (threeW >= 230f * uiScale) {
+                        val dW = minOf(maxW, threeW)
+                        val horizTotal = dW * 3f + dGap * 2f
                         val startX = (screenWidth - horizTotal) / 2f
                         val y = screenHeight / 2f - dH / 2f
+                        canvas.drawText("请选择模式", screenWidth / 2f, y - 40f * uiScale, modeNamePaint)
                         addModeButton(canvas, target, Difficulty.NORMAL, startX, y, dW, dH, normalColor, normalPressed, "start_normal")
                         addModeButton(canvas, target, Difficulty.MASTER, startX + dW + dGap, y, dW, dH, masterColor, masterPressed, "start_master")
+                        addModeButton(canvas, target, Difficulty.NORMAL, startX + (dW + dGap) * 2f, y, dW, dH, onlineColor, onlinePressed, "start_online")
                     } else {
-                        // 屏幕过窄：改为上下居中竖排
+                        val dW = minOf(maxW, screenWidth - 2f * marginX)
+                        val rowH = minOf(dH, (screenHeight - 150f * uiScale - 2f * dGap) / 3f).coerceAtLeast(170f * uiScale)
                         val x = (screenWidth - dW) / 2f
-                        val totalH = dH * 2f + dGap
-                        val startY = (screenHeight - totalH) / 2f
-                        addModeButton(canvas, target, Difficulty.NORMAL, x, startY, dW, dH, normalColor, normalPressed, "start_normal")
-                        addModeButton(canvas, target, Difficulty.MASTER, x, startY + dH + dGap, dW, dH, masterColor, masterPressed, "start_master")
+                        val totalH = rowH * 3f + dGap * 2f
+                        val startY = (screenHeight - totalH) / 2f + 20f * uiScale
+                        canvas.drawText("请选择模式", screenWidth / 2f, startY - 34f * uiScale, modeNamePaint)
+                        addModeButton(canvas, target, Difficulty.NORMAL, x, startY, dW, rowH, normalColor, normalPressed, "start_normal")
+                        addModeButton(canvas, target, Difficulty.MASTER, x, startY + rowH + dGap, dW, rowH, masterColor, masterPressed, "start_master")
+                        addModeButton(canvas, target, Difficulty.NORMAL, x, startY + (rowH + dGap) * 2f, dW, rowH, onlineColor, onlinePressed, "start_online")
                     }
                     // 右下角设置图标
                     addSettingsButton(canvas, target)
@@ -2650,7 +2927,9 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     /** 思考中动态省略号：随时间循环 . .. ... */
     private fun thinkingTip(playerIndex: Int): String {
         val dots = ".".repeat(((animTime / 400L) % 3L).toInt() + 1)
-        return (if (playerIndex == 1) "电脑A思考中" else "电脑B思考中") + dots
+        val name = if (::gameEngine.isInitialized) gameEngine.players[playerIndex].name else
+            (if (playerIndex == 1) "电脑A" else "电脑B")
+        return "${name}思考中$dots"
     }
 
     /**
@@ -2678,7 +2957,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         canvas.drawRoundRect(scratchRect, 22f, 22f, buttonHighlightPaint)
         canvas.drawRoundRect(rect, 22f, 22f, buttonStrokePaint)
 
-        val stat = modeStats[mode] ?: ModeStat()
+        val stat = if (action == "start_online") onlineStat else (modeStats[mode] ?: ModeStat())
         val rate = if (stat.games > 0) (stat.wins * 100.0 / stat.games) else 0.0
         val totalRateLine = "总胜率:${stat.wins}/${stat.games} (${"%.0f".format(rate)}%)"
         val scoreLine = "总积分:${stat.score}"
@@ -2702,7 +2981,11 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val c3 = blockTop + nameH + statH * 2 + lineGap * 3 + blankGap + statH / 2f        // 地主胜率（含留白）
         val c4 = c3 + lineGap + statH                                                      // 农民胜率
         canvas.drawText(
-            if (mode == Difficulty.MASTER) "大师" else "普通",
+            when {
+                action == "start_online" -> "联机"
+                mode == Difficulty.MASTER -> "大师"
+                else -> "普通"
+            },
             x + w / 2f, c0 + nameH * 0.32f, modeNamePaint
         )
         // 汇总行（总积分/总胜率）用标准加粗画笔（DEFAULT_BOLD，普通填充）+ 放大 1.2 倍突出层级；
@@ -3004,7 +3287,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         // 主界面(MENU)不显示状态栏，选择难度进入游戏后再显示
         if (gameEngine.stateMachine.phase == GamePhase.MENU) return
 
-        val stat = modeStats[displayMode] ?: ModeStat()
+        val stat = if (onlineGameActive) onlineStat else (modeStats[displayMode] ?: ModeStat())
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.textSize = 36f * uiScale                            // 模式与胜率/积分统一字号
         textPaint.color = Color.WHITE
@@ -3017,7 +3300,11 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val rate = if (stat.games > 0) (stat.wins * 100.0 / stat.games) else 0.0
         // 胜率格式保留：胜率:胜场/总场 (胜率%)
         val rateText = "胜率:${stat.wins}/${stat.games} (${"%.0f".format(rate)}%)"
-        val modeText = if (displayMode == Difficulty.MASTER) "大师" else "普通"
+        val modeText = when {
+            onlineGameActive -> "联机"
+            displayMode == Difficulty.MASTER -> "大师"
+            else -> "普通"
+        }
 
         val sScore = textPaint.measureText(scoreText)
         val sRate = textPaint.measureText(rateText)
@@ -3039,6 +3326,535 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         canvas.drawText(scoreText, scoreLeft, y, textPaint)
 
         textPaint.textAlign = Paint.Align.CENTER
+    }
+
+    // ==================== 联机模式 UI 绘制 ====================
+
+    private fun drawOnlineUi(canvas: Canvas, target: MutableList<ButtonRect>) {
+        val baseTarget = if (onlineProfileOpen) mutableListOf() else target
+        when (onlineScreen) {
+            OnlineScreen.CHOOSE -> drawOnlineChoose(canvas, baseTarget)
+            OnlineScreen.HOST -> drawOnlineHost(canvas, baseTarget)
+            OnlineScreen.CLIENT -> drawOnlineClient(canvas, baseTarget)
+            OnlineScreen.NONE -> {}
+        }
+        if (onlineProfileOpen) drawOnlineProfileModal(canvas, target)
+    }
+
+    private fun onlineHeader(canvas: Canvas, title: String, backLabel: String, backAction: String,
+                             target: MutableList<ButtonRect>, showProfileInHeader: Boolean = false) {
+        val s = uiScale
+        onlineTextPaint.textSize = 46f * s
+        onlineTextPaint.color = Color.WHITE
+        drawTextWithShadow(canvas, title, screenWidth / 2f, 62f * s, onlineTextPaint)
+
+        if (showProfileInHeader) {
+            // 联机选择页左上角个人资料
+            val avatarCx = 24f * s + 34f * s
+            val avatarCy = 52f * s
+            drawAvatarCircle(canvas, onlineProfileAvatar, avatarCx, avatarCy, 34f * s, onlineProfileName)
+            onlineSmallPaint.textSize = 26f * s
+            onlineSmallPaint.color = Color.WHITE
+            onlineSmallPaint.textAlign = Paint.Align.LEFT
+            canvas.drawText(ellipsize(onlineProfileName, onlineSmallPaint, 170f * s),
+                avatarCx + 42f * s, avatarCy - 4f * s, onlineSmallPaint)
+            onlineSmallPaint.textAlign = Paint.Align.CENTER
+            addOnlineButton(canvas, target, "修改资料", 92f * s, 60f * s, 148f * s, 42f * s,
+                Palette.btnGray, Palette.btnGrayDark, "online_profile", 22f * s)
+        }
+
+        if (backAction.isNotEmpty()) {
+            addOnlineButton(canvas, target, backLabel, screenWidth - 30f * s - 170f * s, 22f * s,
+                170f * s, 62f * s, Palette.btnGray, Palette.btnGrayDark, backAction, 30f * s)
+        }
+    }
+
+    /** 联机大厅左下角个人资料按钮（头像 + 昵称 + 修改资料入口） */
+    private fun drawOnlineProfileButton(canvas: Canvas, target: MutableList<ButtonRect>) {
+        val s = uiScale
+        val w = 300f * s
+        val h = 70f * s
+        val x = 24f * s
+        val y = screenHeight - 24f * s - h
+        val rect = RectF(x, y, x + w, y + h)
+        onlinePanelPaint.color = Color.argb(150, 12, 36, 20)
+        canvas.drawRoundRect(rect, 35f * s, 35f * s, onlinePanelPaint)
+        onlineBorderPaint.color = Palette.glassBorder
+        onlineBorderPaint.strokeWidth = 2f
+        canvas.drawRoundRect(rect, 35f * s, 35f * s, onlineBorderPaint)
+        val avatarCx = x + 35f * s
+        val avatarCy = y + h / 2f
+        drawAvatarCircle(canvas, onlineProfileAvatar, avatarCx, avatarCy, 28f * s, onlineProfileName)
+        onlineSmallPaint.textAlign = Paint.Align.LEFT
+        onlineSmallPaint.textSize = 24f * s
+        onlineSmallPaint.color = Color.WHITE
+        canvas.drawText(ellipsize(onlineProfileName, onlineSmallPaint, w - 96f * s),
+            x + 70f * s, y + 31f * s, onlineSmallPaint)
+        onlineSmallPaint.textSize = 19f * s
+        onlineSmallPaint.color = Palette.textLightGray
+        canvas.drawText("修改资料", x + 70f * s, y + 56f * s, onlineSmallPaint)
+        onlineSmallPaint.textAlign = Paint.Align.CENTER
+        target.add(ButtonRect("online_profile", rect, 0, 0, "online_profile"))
+    }
+
+    private fun drawOnlineChoose(canvas: Canvas, target: MutableList<ButtonRect>) {
+        val s = uiScale
+        onlineHeader(canvas, "联机对战", "返回主界面", "online_back", target, showProfileInHeader = true)
+
+        // 统计面板
+        val panelW = minOf(screenWidth - 80f * s, 980f * s)
+        val panelH = 130f * s
+        val px = (screenWidth - panelW) / 2f
+        val py = 132f * s
+        onlinePanelPaint.color = Color.argb(150, 10, 30, 16)
+        scratchRect.set(px, py, px + panelW, py + panelH)
+        canvas.drawRoundRect(scratchRect, 18f, 18f, onlinePanelPaint)
+        onlineBorderPaint.color = Color.argb(120, 255, 255, 255)
+        onlineBorderPaint.strokeWidth = 2f
+        canvas.drawRoundRect(scratchRect, 18f, 18f, onlineBorderPaint)
+
+        val st = onlineStat
+        val rate = if (st.games > 0) st.wins * 100.0 / st.games else 0.0
+        val ldRate = if (st.landlordGames > 0) st.landlordWins * 100.0 / st.landlordGames else 0.0
+        val fmRate = if (st.farmerGames > 0) st.farmerWins * 100.0 / st.farmerGames else 0.0
+        onlineSmallPaint.textSize = 30f * s
+        onlineSmallPaint.color = Palette.gold
+        canvas.drawText("总积分: ${st.score}    总胜率: ${st.wins}/${st.games} (${"%.0f".format(rate)}%)",
+            screenWidth / 2f, py + 54f * s, onlineSmallPaint)
+        onlineSmallPaint.color = Palette.textLightGray
+        canvas.drawText("地主胜率: ${st.landlordWins}/${st.landlordGames} (${"%.0f".format(ldRate)}%)    农民胜率: ${st.farmerWins}/${st.farmerGames} (${"%.0f".format(fmRate)}%)",
+            screenWidth / 2f, py + 98f * s, onlineSmallPaint)
+
+        // 创建 / 加入 房间
+        val btnW = minOf(380f * s, (screenWidth - 200f * s) / 2f)
+        val btnH = 170f * s
+        val gap = 80f * s
+        val totalW = btnW * 2f + gap
+        val startX = (screenWidth - totalW) / 2f
+        val y = screenHeight / 2f + 10f * s
+        addOnlineButton(canvas, target, "创建房间", startX, y, btnW, btnH,
+            Palette.btnGreen, Palette.btnGreenDark, "online_create", 56f * s)
+        addOnlineButton(canvas, target, "加入房间", startX + btnW + gap, y, btnW, btnH,
+            Palette.btnBlue, Palette.btnBlueDark, "online_join", 56f * s)
+
+        onlineSmallPaint.textSize = 28f * s
+        onlineSmallPaint.color = Palette.textLightGray
+        canvas.drawText("联机对局中的电脑与掉线接管均使用大师算法；掉线 10 秒由 AI 临时接管，重连后恢复。",
+            screenWidth / 2f, minOf(screenHeight - 50f * s, y + btnH + 70f * s), onlineSmallPaint)
+    }
+
+    private fun resolveHostSeats(): List<SeatView> {
+        if (onlineLobby.seats.size >= 3) return onlineLobby.seats
+        return listOf(
+            SeatView(0, onlineProfileName, "", true, true, false, true),
+            SeatView(1, "电脑A", "", false, true, false, false),
+            SeatView(2, "电脑B", "", false, true, false, false)
+        )
+    }
+
+    private fun drawOnlineHost(canvas: Canvas, target: MutableList<ButtonRect>) {
+        val s = uiScale
+        onlineHeader(canvas, "创建房间", "退出房间", "online_room_back", target)
+        drawOnlineProfileButton(canvas, target)
+
+        val seats = resolveHostSeats()
+        val seatTop = 112f * s
+        drawSeatRow(canvas, target, seats, seatTop, true, true, onlineLobby.selfSeat.coerceAtLeast(0))
+
+        val roomInfo = if (onlineLobby.roomId.isNotEmpty()) "房间号: ${onlineLobby.roomId}" else "正在创建房间..."
+        onlineSmallPaint.textSize = 28f * s
+        onlineSmallPaint.color = Palette.gold
+        canvas.drawText(roomInfo, screenWidth / 2f, seatTop - 14f * s, onlineSmallPaint)
+
+        // 地址分享面板
+        val addrY = seatTop + 300f * s + 22f * s
+        val rowH = 52f * s
+        val panelW = minOf(screenWidth - 80f * s, 980f * s)
+        val panelX = (screenWidth - panelW) / 2f
+        val port = onlineLobby.port
+        val ipv4 = onlineLobby.ipv4
+        val ipv6 = onlineLobby.ipv6
+        val v4Text = if (ipv4.isNotEmpty() && port > 0) "IPv4: $ipv4:$port" else "IPv4: 正在获取地址..."
+        val v6Text = if (ipv6.isNotEmpty() && port > 0) "IPv6: [$ipv6]:$port" else "IPv6: 未检测到可用地址"
+
+        onlinePanelPaint.color = Color.argb(140, 10, 30, 16)
+        scratchRect.set(panelX, addrY, panelX + panelW, addrY + rowH * 2f + 12f * s)
+        canvas.drawRoundRect(scratchRect, 16f, 16f, onlinePanelPaint)
+        onlineBorderPaint.color = Color.argb(90, 255, 255, 255)
+        onlineBorderPaint.strokeWidth = 2f
+        canvas.drawRoundRect(scratchRect, 16f, 16f, onlineBorderPaint)
+
+        val shareW = 108f * s
+        val shareH = 40f * s
+        for (i in 0..1) {
+            val rowY = addrY + 10f * s + i * rowH
+            onlineSmallPaint.textAlign = Paint.Align.LEFT
+            onlineSmallPaint.textSize = 28f * s
+            onlineSmallPaint.color = if (i == 0) Color.WHITE else Palette.textLightGray
+            val text = if (i == 0) v4Text else v6Text
+            canvas.drawText(ellipsize(text, onlineSmallPaint, panelW - shareW - 40f * s),
+                panelX + 20f * s, rowY + 34f * s, onlineSmallPaint)
+            onlineSmallPaint.textAlign = Paint.Align.CENTER
+            val canShare = i == 0 && ipv4.isNotEmpty() && port > 0 || i == 1 && ipv6.isNotEmpty() && port > 0
+            addOnlineButton(canvas, target, "分享", panelX + panelW - shareW - 14f * s, rowY,
+                shareW, shareH, Palette.btnBlue, Palette.btnBlueDark,
+                if (i == 0) "online_share_v4" else "online_share_v6", 24f * s, canShare)
+        }
+
+        // 开始按钮（右下角）
+        val canStart = seats.any { it.seat in 1..2 && it.isHuman && it.online }
+        val startW = 340f * s
+        val startH = 84f * s
+        val startX = screenWidth - 30f * s - startW
+        val startY = screenHeight - 24f * s - startH
+        onlineSmallPaint.textSize = 26f * s
+        onlineSmallPaint.color = if (canStart) Palette.textGreen else Palette.textLightGray
+        val status = onlineStatusText.ifEmpty { onlineLobby.statusText }
+        val hint = when {
+            canStart -> "可开始游戏（2 人+1 AI 或 3 人）"
+            status.startsWith("正在") || status.contains("失败") -> status
+            else -> "至少需要 1 名玩家加入房间后才能开始"
+        }
+        onlineSmallPaint.textAlign = Paint.Align.RIGHT
+        canvas.drawText(hint, screenWidth - 30f * s, startY - 14f * s, onlineSmallPaint)
+        onlineSmallPaint.textAlign = Paint.Align.CENTER
+        addOnlineButton(canvas, target, "开始游戏", startX, startY,
+            startW, startH, Palette.btnGreen, Palette.btnGreenDark, "online_start", 44f * s, canStart)
+    }
+
+    private fun drawOnlineClient(canvas: Canvas, target: MutableList<ButtonRect>) {
+        val s = uiScale
+        onlineHeader(canvas, "加入房间", "退出房间", "online_room_back", target)
+        drawOnlineProfileButton(canvas, target)
+
+        val connected = onlineLobby.connected
+        val seats: List<SeatView> = if (connected && onlineLobby.seats.size >= 3) {
+            onlineLobby.seats
+        } else {
+            listOf(
+                SeatView(0, "1号位（房主）", "", true, false, false, true),
+                SeatView(1, "2号位", "", false, false, false, false),
+                SeatView(2, "3号位", "", false, false, false, false)
+            )
+        }
+        val seatTop = 112f * s
+        drawSeatRow(canvas, target, seats, seatTop, false, connected, onlineLobby.selfSeat)
+
+        if (connected) {
+            onlineSmallPaint.textSize = 26f * s
+            onlineSmallPaint.color = Palette.gold
+            val selfTxt = when {
+                onlineLobby.started && onlineLobby.selfSeat !in 1..2 -> "对局进行中，请等待房主开始新一局"
+                onlineLobby.selfSeat in 0..2 -> {
+                    "已加入 ${onlineLobby.selfSeat + 1}号位" + if (onlineLobby.selfSeat == 0) "（房主）" else ""
+                }
+                else -> "已连接房间，点击 2/3 号空位即可入座"
+            }
+            canvas.drawText(selfTxt, screenWidth / 2f, seatTop - 14f * s, onlineSmallPaint)
+        }
+
+        // 地址输入框（Activity 用 EditText 覆盖该区域；getJoinInputRect 与此保持一致）
+        val inputRect = getJoinInputRect()
+        onlineSmallPaint.textSize = 24f * s
+        onlineSmallPaint.color = Palette.textLightGray
+        onlineSmallPaint.textAlign = Paint.Align.LEFT
+        canvas.drawText("主机地址（如 192.168.1.5:28888 或 [IPv6]:28888）",
+            inputRect.left, inputRect.top - 12f * s, onlineSmallPaint)
+        onlineSmallPaint.textAlign = Paint.Align.CENTER
+
+        onlinePanelPaint.color = Color.argb(160, 8, 24, 14)
+        canvas.drawRoundRect(inputRect, 14f, 14f, onlinePanelPaint)
+        onlineBorderPaint.color = if (connected) Palette.textGreen else Palette.glassBorder
+        onlineBorderPaint.strokeWidth = 2f
+        canvas.drawRoundRect(inputRect, 14f, 14f, onlineBorderPaint)
+
+        if (connected) {
+            onlineSmallPaint.textSize = 30f * s
+            onlineSmallPaint.color = Color.WHITE
+            onlineSmallPaint.textAlign = Paint.Align.LEFT
+            val addrText = if (onlineLobby.roomId.isNotEmpty()) "已连接 · 房间号 ${onlineLobby.roomId}" else "已连接"
+            canvas.drawText(addrText, inputRect.left + 20f * s, inputRect.centerY() + 10f * s, onlineSmallPaint)
+            onlineSmallPaint.textAlign = Paint.Align.CENTER
+        }
+
+        val btnW = 190f * s
+        val btnH = inputRect.height()
+        val btnX = inputRect.right + 18f * s
+        if (connected) {
+            addOnlineButton(canvas, target, "断开", btnX, inputRect.top, btnW, btnH,
+                Palette.btnGray, Palette.btnGrayDark, "online_disconnect", 38f * s)
+        } else {
+            addOnlineButton(canvas, target, "连接", btnX, inputRect.top, btnW, btnH,
+                Palette.btnGreen, Palette.btnGreenDark, "online_connect", 38f * s)
+        }
+
+        onlineSmallPaint.textSize = 26f * s
+        onlineSmallPaint.color = Palette.textLightGray
+        val status = onlineStatusText.ifEmpty { onlineLobby.statusText }
+        val hint = if (status.isNotEmpty()) status else if (connected) {
+            if (onlineLobby.started) "对局进行中，请等待本局结束"
+            else "点击 2/3 号空位入座，点击自己的座位可离开；等待房主开始游戏"
+        } else "输入房主分享的地址后点击连接"
+        canvas.drawText(hint, screenWidth / 2f, inputRect.bottom + 42f * s, onlineSmallPaint)
+    }
+
+    private fun drawSeatRow(canvas: Canvas, target: MutableList<ButtonRect>, seats: List<SeatView>,
+                            top: Float, hostMode: Boolean, connected: Boolean, highlightSeat: Int) {
+        val s = uiScale
+        val seatW = 250f * s
+        val seatH = 300f * s
+        val gap = 32f * s
+        val totalW = seatW * 3f + gap * 2f
+        val startX = (screenWidth - totalW) / 2f
+        for (lane in 0..2) {
+            val seat = seats.getOrNull(lane)
+            val x = startX + lane * (seatW + gap)
+            if (seat == null) {
+                drawEmptySeat(canvas, x, top, seatW, seatH, lane + 1)
+                continue
+            }
+            val isSelf = seat.seat == highlightSeat && connected
+            val clickable = !hostMode && connected && !onlineLobby.started && seat.seat in 1..2 &&
+                (seat.isAI || seat.seat == highlightSeat)
+            drawSeatCard(canvas, target, seat, x, top, seatW, seatH, isSelf, clickable, hostMode, connected)
+        }
+    }
+
+    private fun drawEmptySeat(canvas: Canvas, x: Float, y: Float, w: Float, h: Float, number: Int) {
+        val s = uiScale
+        onlinePanelPaint.color = Color.argb(110, 10, 30, 16)
+        scratchRect.set(x, y, x + w, y + h)
+        canvas.drawRoundRect(scratchRect, 20f, 20f, onlinePanelPaint)
+        onlineBorderPaint.color = Color.argb(60, 255, 255, 255)
+        onlineBorderPaint.strokeWidth = 2f
+        canvas.drawRoundRect(scratchRect, 20f, 20f, onlineBorderPaint)
+        onlineSmallPaint.textSize = 30f * s
+        onlineSmallPaint.color = Palette.textLightGray
+        canvas.drawText("${number}号位", x + w / 2f, y + h / 2f + 10f * s, onlineSmallPaint)
+    }
+
+    private fun drawSeatCard(canvas: Canvas, target: MutableList<ButtonRect>, seat: SeatView,
+                             x: Float, y: Float, w: Float, h: Float,
+                             isSelf: Boolean, clickable: Boolean, hostMode: Boolean, connected: Boolean) {
+        val s = uiScale
+        val rect = RectF(x, y, x + w, y + h)
+        onlinePanelPaint.color = Color.argb(150, 12, 36, 20)
+        canvas.drawRoundRect(rect, 20f, 20f, onlinePanelPaint)
+        if (isSelf) {
+            val pulse = ((sin(animTime / 220.0) + 1.0) / 2.0).toFloat()
+            onlineBorderPaint.color = Color.argb((150 + 105 * pulse).toInt(), 255, 213, 79)
+            onlineBorderPaint.strokeWidth = 3f + 4f * pulse
+        } else {
+            onlineBorderPaint.color = Palette.glassBorder
+            onlineBorderPaint.strokeWidth = 2f
+        }
+        canvas.drawRoundRect(rect, 20f, 20f, onlineBorderPaint)
+
+        val cx = x + w / 2f
+        val avatarCy = y + 92f * s
+        val bmp = decodeAvatarCached(seat.avatarB64) ?: if (isSelf) onlineProfileAvatar else null
+        drawAvatarCircle(canvas, bmp, cx, avatarCy, 56f * s, seat.name)
+
+        onlineSmallPaint.textAlign = Paint.Align.CENTER
+        onlineSmallPaint.textSize = 32f * s
+        onlineSmallPaint.color = if (seat.online) Color.WHITE else Color.parseColor("#90A4AE")
+        val name = ellipsize(seat.name.ifBlank { "玩家" }, onlineSmallPaint, w - 24f * s)
+        canvas.drawText(name, cx, y + 190f * s, onlineSmallPaint)
+
+        val seatNo = "${seat.seat + 1}号位"
+        val status = when {
+            !connected && !hostMode -> "未连接"
+            seat.isHost -> "$seatNo · 房主"
+            seat.isAI && hostMode -> "$seatNo · AI"
+            seat.isAI -> if (onlineLobby.started) "$seatNo · 等待新一局" else "$seatNo · 点击入座"
+            seat.aiTakeover -> "$seatNo · AI接管"
+            !seat.online -> "$seatNo · 重连中"
+            seat.seat == onlineLobby.selfSeat && connected && !hostMode -> "我 · 点击离开"
+            isSelf && hostMode -> "$seatNo · 我（房主）"
+            else -> "$seatNo · 玩家"
+        }
+        onlineSmallPaint.textSize = 23f * s
+        onlineSmallPaint.color = when {
+            seat.aiTakeover || !seat.online -> Color.parseColor("#EF9A9A")
+            seat.isHuman -> Palette.textGreen
+            else -> Palette.textLightGray
+        }
+        canvas.drawText(status, cx, y + 222f * s, onlineSmallPaint)
+
+        if (connected && !seat.isAI) {
+            val stat = onlineNetStats.firstOrNull { it.seat == seat.seat }
+            drawNetQuality(canvas, cx, y + 256f * s, stat, stat?.isAI ?: false, false)
+        } else {
+            onlineSmallPaint.textSize = 24f * s
+            onlineSmallPaint.color = Color.parseColor("#90A4AE")
+            canvas.drawText(if (seat.isAI) "AI" else "--", cx, y + 256f * s, onlineSmallPaint)
+        }
+
+        if (clickable) {
+            target.add(ButtonRect(name, rect, 0, 0, "online_seat_${seat.seat}"))
+        }
+    }
+
+    private fun drawOnlineProfileModal(canvas: Canvas, target: MutableList<ButtonRect>) {
+        val s = uiScale
+        canvas.drawRect(0f, 0f, screenWidth.toFloat(), screenHeight.toFloat(), modalDimPaint)
+        val panelW = minOf(screenWidth - 80f * s, 720f * s)
+        val panelH = 560f * s
+        val px = (screenWidth - panelW) / 2f
+        val py = (screenHeight - panelH) / 2f
+        onlinePanelPaint.color = Color.argb(248, 18, 44, 28)
+        scratchRect.set(px, py, px + panelW, py + panelH)
+        canvas.drawRoundRect(scratchRect, 24f, 24f, onlinePanelPaint)
+        onlineBorderPaint.color = Palette.glassBorder
+        onlineBorderPaint.strokeWidth = 3f
+        canvas.drawRoundRect(scratchRect, 24f, 24f, onlineBorderPaint)
+
+        onlineTextPaint.textSize = 40f * s
+        onlineTextPaint.color = Color.WHITE
+        drawTextWithShadow(canvas, "个人资料", screenWidth / 2f, py + 54f * s, onlineTextPaint)
+
+        drawAvatarCircle(canvas, onlineProfileAvatar, screenWidth / 2f, py + 156f * s, 86f * s, onlineProfileName)
+
+        onlineSmallPaint.textSize = 36f * s
+        onlineSmallPaint.color = Palette.gold
+        canvas.drawText(ellipsize(onlineProfileName, onlineSmallPaint, panelW - 80f * s),
+            screenWidth / 2f, py + 296f * s, onlineSmallPaint)
+
+        val btnGap = 24f * s
+        val btnW = (panelW - 80f * s - btnGap) / 2f
+        val rowY = py + 340f * s
+        addOnlineButton(canvas, target, "更换头像", px + 40f * s, rowY, btnW, 78f * s,
+            Palette.btnBlue, Palette.btnBlueDark, "online_profile_avatar", 36f * s)
+        addOnlineButton(canvas, target, "修改名字", px + 40f * s + btnW + btnGap, rowY, btnW, 78f * s,
+            Palette.btnOrange, Palette.btnOrangeDark, "online_profile_name", 36f * s)
+        addOnlineButton(canvas, target, "完成", px + panelW / 2f - 150f * s, py + 444f * s, 300f * s, 78f * s,
+            Palette.btnGreen, Palette.btnGreenDark, "online_profile_close", 38f * s)
+    }
+
+    private fun addOnlineButton(canvas: Canvas, target: MutableList<ButtonRect>, text: String,
+                                x: Float, y: Float, w: Float, h: Float, color: Int, pressedColor: Int,
+                                action: String, textSize: Float = 36f * uiScale,
+                                enabled: Boolean = true, register: Boolean = true) {
+        val rect = RectF(x, y, x + w, y + h)
+        val isPressed = enabled && action == pressedAction
+        if (enabled && register) target.add(ButtonRect(text, rect, color, pressedColor, action))
+        shadowPaint.color = Color.argb(if (isPressed) 50 else 90, 0, 0, 0)
+        val shOff = if (isPressed) 2f else 5f
+        scratchRect.set(x + 2f, y + shOff, x + w + 2f, y + h + shOff)
+        canvas.drawRoundRect(scratchRect, 16f, 16f, shadowPaint)
+        buttonPaint.shader = if (enabled) buttonShader(color, pressedColor, isPressed, y, h) else null
+        buttonPaint.color = if (enabled) Color.WHITE else Color.parseColor("#546E7A")
+        canvas.drawRoundRect(rect, 16f, 16f, buttonPaint)
+        buttonPaint.shader = null
+        if (isPressed) canvas.drawRoundRect(rect, 16f, 16f, buttonOverlayPaint)
+        scratchRect.set(x + 2f, y + 1f, x + w - 2f, y + h * 0.48f)
+        canvas.drawRoundRect(scratchRect, 16f, 16f, buttonHighlightPaint)
+        canvas.drawRoundRect(rect, 16f, 16f, buttonStrokePaint)
+        buttonTextPaint.color = if (enabled) Color.WHITE else Color.parseColor("#B0BEC5")
+        buttonTextPaint.textSize = textSize
+        buttonTextPaint.textAlign = Paint.Align.CENTER
+        drawTextWithShadow(canvas, text, x + w / 2f, y + h / 2f + textSize * 0.35f, buttonTextPaint)
+    }
+
+    private fun drawAvatarCircle(canvas: Canvas, bmp: Bitmap?, cx: Float, cy: Float, r: Float, label: String) {
+        avatarBgPaint.color = Color.parseColor("#37474F")
+        canvas.drawCircle(cx, cy, r, avatarBgPaint)
+        if (bmp != null) {
+            canvas.save()
+            avatarClipPath.reset()
+            avatarClipPath.addCircle(cx, cy, r, Path.Direction.CW)
+            canvas.clipPath(avatarClipPath)
+            val side = min(bmp.width, bmp.height)
+            val sx = (bmp.width - side) / 2
+            val sy = (bmp.height - side) / 2
+            avatarSrcRect.set(sx, sy, sx + side, sy + side)
+            avatarDstRect.set(cx - r, cy - r, cx + r, cy + r)
+            canvas.drawBitmap(bmp, avatarSrcRect, avatarDstRect, avatarBmpPaint)
+            canvas.restore()
+        } else {
+            onlineTextPaint.textSize = r * 0.9f
+            onlineTextPaint.color = Color.WHITE
+            val ch = label.trim().firstOrNull()?.toString() ?: "玩"
+            canvas.drawText(ch, cx, cy + r * 0.32f, onlineTextPaint)
+        }
+        avatarRingPaint.color = Color.argb(200, 255, 255, 255)
+        avatarRingPaint.strokeWidth = 2f * uiScale
+        canvas.drawCircle(cx, cy, r, avatarRingPaint)
+    }
+
+    private fun netQualityColor(stat: SeatNetStat?): Int {
+        if (stat == null || !stat.valid) return Color.parseColor("#90A4AE")
+        return when {
+            stat.lossPct >= 30 || stat.rttMs > 200 -> Color.parseColor("#EF5350")
+            stat.lossPct >= 10 || stat.rttMs > 120 -> Color.parseColor("#FFCA28")
+            else -> Color.parseColor("#66BB6A")
+        }
+    }
+
+    private fun netQualityBars(stat: SeatNetStat?): Int {
+        if (stat == null || !stat.valid) return 0
+        var bars = when {
+            stat.rttMs <= 60 -> 4
+            stat.rttMs <= 120 -> 3
+            stat.rttMs <= 200 -> 2
+            else -> 1
+        }
+        if (stat.lossPct >= 30) bars = minOf(bars, 1)
+        else if (stat.lossPct >= 10) bars = minOf(bars, 2)
+        return bars
+    }
+
+    private fun drawNetQuality(canvas: Canvas, cx: Float, cy: Float, stat: SeatNetStat?,
+                               isAI: Boolean, compact: Boolean) {
+        val s = uiScale
+        onlineSmallPaint.textAlign = Paint.Align.LEFT
+        onlineSmallPaint.textSize = (if (compact) 22f else 24f) * s
+        if (isAI || stat == null) {
+            onlineSmallPaint.textAlign = Paint.Align.CENTER
+            onlineSmallPaint.color = Color.parseColor("#90A4AE")
+            canvas.drawText("AI", cx, cy + 8f * s, onlineSmallPaint)
+            return
+        }
+        val label = if (!stat.valid) "重连中" else "${stat.rttMs}ms ${stat.lossPct}%"
+        val tw = onlineSmallPaint.measureText(label)
+        val barW = (if (compact) 5f else 6f) * s
+        val barGap = 3f * s
+        val barsW = barW * 4f + barGap * 3f
+        val totalW = barsW + 6f * s + tw
+        val startX = cx - totalW / 2f
+        val maxH = (if (compact) 13f else 16f) * s
+        val bottom = cy + 8f * s
+        val filled = netQualityBars(stat)
+        val color = netQualityColor(stat)
+        for (i in 0..3) {
+            val bh = maxH * (0.35f + 0.65f * (i + 1) / 4f)
+            val bx = startX + i * (barW + barGap)
+            onlineBarPaint.color = if (i < filled) color else Color.argb(90, 255, 255, 255)
+            scratchRect.set(bx, bottom - bh, bx + barW, bottom)
+            canvas.drawRoundRect(scratchRect, 2f, 2f, onlineBarPaint)
+        }
+        onlineSmallPaint.color = color
+        canvas.drawText(label, startX + barsW + 6f * s, cy + 8f * s, onlineSmallPaint)
+        onlineSmallPaint.textAlign = Paint.Align.CENTER
+    }
+
+    private fun drawOnlineSelfChip(canvas: Canvas) {
+        val s = uiScale
+        val cy = 44f * s
+        drawAvatarCircle(canvas, onlineProfileAvatar, 46f * s, cy, 26f * s, onlineProfileName)
+        onlineSmallPaint.textAlign = Paint.Align.LEFT
+        onlineSmallPaint.textSize = 24f * s
+        onlineSmallPaint.color = Color.WHITE
+        canvas.drawText(ellipsize(onlineProfileName, onlineSmallPaint, 130f * s), 80f * s, 38f * s, onlineSmallPaint)
+        onlineSmallPaint.textAlign = Paint.Align.CENTER
+        drawNetQuality(canvas, 80f * s + 68f * s, 58f * s, onlineGameStats.getOrNull(0), false, true)
+    }
+
+    private fun ellipsize(text: String, paint: Paint, maxWidth: Float): String {
+        if (paint.measureText(text) <= maxWidth) return text
+        var end = text.length
+        while (end > 1 && paint.measureText(text.substring(0, end) + "…") > maxWidth) end--
+        return text.substring(0, end) + "…"
     }
 
 }
