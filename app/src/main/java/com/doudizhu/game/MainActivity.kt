@@ -421,6 +421,16 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             gameSurfaceView.refresh()
         }
 
+        // 主界面设置：重置联机统计数据（清零并持久化，与普通/大师相互独立）
+        gameSurfaceView.onResetOnlineStats = {
+            onlineStats.score = 0; onlineStats.games = 0; onlineStats.wins = 0
+            onlineStats.landlordGames = 0; onlineStats.landlordWins = 0
+            onlineStats.farmerGames = 0; onlineStats.farmerWins = 0
+            saveStats()
+            applyOnlineStatsToUi()
+            gameSurfaceView.refresh()
+        }
+
         // 恢复大师模式 AI 策略到引擎与 UI 显示
         gameEngine.farmerTeammateStrategy = farmerTeammateStrategy
         gameEngine.playerHintStrategy = playerHintStrategy

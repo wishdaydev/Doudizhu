@@ -698,9 +698,13 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
 
     /** 主界面设置窗口与重置确认状态 */
     private var settingsOpen = false
-    private var confirmResetMode: Difficulty? = null
+    /** 设置窗口可重置的统计桶：普通 / 大师 / 联机（三者相互独立） */
+    enum class ResetTarget { NORMAL, MASTER, ONLINE }
+    private var confirmResetTarget: ResetTarget? = null
     /** 重置某模式统计的回调（由 MainActivity 注入，负责清零并持久化保存） */
     var onResetStats: ((Difficulty) -> Unit)? = null
+    /** 重置联机统计的回调（由 MainActivity 注入，负责清零并持久化保存） */
+    var onResetOnlineStats: (() -> Unit)? = null
 
     /** 大师模式 AI 策略（本地显示状态，由 MainActivity 启动时初始化） */
     private var masterFarmerStrategy: Difficulty = Difficulty.NORMAL
@@ -1592,25 +1596,34 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 onMasterStrategyChange?.invoke(masterFarmerStrategy, masterHintStrategy)
                 onMasterThinkTimeChange?.invoke(masterThinkSeconds)
                 settingsOpen = false
-                confirmResetMode = null
+                confirmResetTarget = null
                 refresh()
             }
             action == "reset_normal" -> {
-                confirmResetMode = Difficulty.NORMAL
+                confirmResetTarget = ResetTarget.NORMAL
                 refresh()
             }
             action == "reset_master" -> {
-                confirmResetMode = Difficulty.MASTER
+                confirmResetTarget = ResetTarget.MASTER
+                refresh()
+            }
+            action == "reset_online" -> {
+                confirmResetTarget = ResetTarget.ONLINE
                 refresh()
             }
             action == "confirm_reset" -> {
-                confirmResetMode?.let { onResetStats?.invoke(it) }
+                when (confirmResetTarget) {
+                    ResetTarget.NORMAL -> onResetStats?.invoke(Difficulty.NORMAL)
+                    ResetTarget.MASTER -> onResetStats?.invoke(Difficulty.MASTER)
+                    ResetTarget.ONLINE -> onResetOnlineStats?.invoke()
+                    null -> {}
+                }
                 settingsOpen = false
-                confirmResetMode = null
+                confirmResetTarget = null
                 refresh()
             }
             action == "cancel_reset" -> {
-                confirmResetMode = null
+                confirmResetTarget = null
                 refresh()
             }
             action == "export_backup" -> {
@@ -2630,10 +2643,10 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         when {
             // 主界面：难度选择（按钮大小为出牌按钮2倍，居中排列，点击直接进入对应难度）
             phase == GamePhase.MENU -> {
-            if (confirmResetMode != null) {
+            if (confirmResetTarget != null) {
                 // 二次确认弹窗（叠加在设置窗口之上；设置窗口仅画面板不注册按钮，避免重叠误触）
                 drawSettingsWindow(canvas, target, showButtons = false)
-                drawConfirmDialog(canvas, target, confirmResetMode!!)
+                drawConfirmDialog(canvas, target, confirmResetTarget!!)
             } else if (importConfirmPending) {
                 // 导入二次确认弹窗（叠加在设置窗口之上；设置窗口仅画面板不注册按钮）
                 drawSettingsWindow(canvas, target, showButtons = false)
@@ -3077,7 +3090,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         }
     }
 
-    /** 右面板：数据设置（标题「重置胜率数据」+ 两个简化重置按钮：普通模式 / 大师模式） */
+    /** 中面板：数据设置（标题「重置胜率数据」+ 三个简化重置按钮：普通模式 / 大师模式 / 联机模式） */
     private fun drawDataPanel(canvas: Canvas, target: MutableList<ButtonRect>, showButtons: Boolean,
                                px: Float, py: Float, pw: Float, ph: Float, ms: Float) {
         val panel = RectF(px, py, px + pw, py + ph)
@@ -3099,6 +3112,9 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         by += bh + 40f * ms
         addButton(canvas, target, "大师模式", bx, by, bw, bh,
             Palette.rankRed, Palette.btnRedDark, "reset_master")
+        by += bh + 40f * ms
+        addButton(canvas, target, "联机模式", bx, by, bw, bh,
+            Palette.btnBlue, Palette.btnBlueDark, "reset_online")
     }
 
     /** 右面板：备份与还原（导出/导入备份，使用 SAF 系统选择器，无需存储权限） */
@@ -3199,7 +3215,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     }
 
     /** 二次确认弹窗：确认/取消重置某模式统计（整体随 modalScale 缩放，与设置窗口一致） */
-    private fun drawConfirmDialog(canvas: Canvas, target: MutableList<ButtonRect>, mode: Difficulty) {
+    private fun drawConfirmDialog(canvas: Canvas, target: MutableList<ButtonRect>, mode: ResetTarget) {
         canvas.drawRect(0f, 0f, screenWidth.toFloat(), screenHeight.toFloat(), modalDimPaint)
         val ms = modalScale()
         val cw = minOf(screenWidth * 0.62f, 600f * ms)
@@ -3210,7 +3226,11 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         canvas.drawRoundRect(panel, 24f, 24f, panelPaint)
         canvas.drawRoundRect(panel, 24f, 24f, panelBorderPaint)
 
-        val label = if (mode == Difficulty.MASTER) "大师" else "普通"
+        val label = when (mode) {
+            ResetTarget.MASTER -> "大师"
+            ResetTarget.ONLINE -> "联机"
+            ResetTarget.NORMAL -> "普通"
+        }
         buttonTextPaint.textSize = 40f * ms
         buttonTextPaint.color = Color.WHITE
         canvas.drawText("确认重置${label}模式", cx0 + cw / 2f, cy0 + 70f * ms, buttonTextPaint)
