@@ -3362,26 +3362,11 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     }
 
     private fun onlineHeader(canvas: Canvas, title: String, backLabel: String, backAction: String,
-                             target: MutableList<ButtonRect>, showProfileInHeader: Boolean = false) {
+                             target: MutableList<ButtonRect>) {
         val s = uiScale
         onlineTextPaint.textSize = 46f * s
         onlineTextPaint.color = Color.WHITE
         drawTextWithShadow(canvas, title, screenWidth / 2f, 62f * s, onlineTextPaint)
-
-        if (showProfileInHeader) {
-            // 联机选择页左上角个人资料
-            val avatarCx = 24f * s + 34f * s
-            val avatarCy = 52f * s
-            drawAvatarCircle(canvas, onlineProfileAvatar, avatarCx, avatarCy, 34f * s, onlineProfileName)
-            onlineSmallPaint.textSize = 26f * s
-            onlineSmallPaint.color = Color.WHITE
-            onlineSmallPaint.textAlign = Paint.Align.LEFT
-            canvas.drawText(ellipsize(onlineProfileName, onlineSmallPaint, 170f * s),
-                avatarCx + 42f * s, avatarCy - 4f * s, onlineSmallPaint)
-            onlineSmallPaint.textAlign = Paint.Align.CENTER
-            addOnlineButton(canvas, target, "修改资料", 92f * s, 60f * s, 148f * s, 42f * s,
-                Palette.btnGray, Palette.btnGrayDark, "online_profile", 22f * s)
-        }
 
         if (backAction.isNotEmpty()) {
             addOnlineButton(canvas, target, backLabel, screenWidth - 30f * s - 170f * s, 22f * s,
@@ -3389,37 +3374,9 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         }
     }
 
-    /** 联机大厅左下角个人资料按钮（头像 + 昵称 + 修改资料入口） */
-    private fun drawOnlineProfileButton(canvas: Canvas, target: MutableList<ButtonRect>) {
-        val s = uiScale
-        val w = 300f * s
-        val h = 70f * s
-        val x = 24f * s
-        val y = screenHeight - 24f * s - h
-        val rect = RectF(x, y, x + w, y + h)
-        onlinePanelPaint.color = Color.argb(150, 12, 36, 20)
-        canvas.drawRoundRect(rect, 35f * s, 35f * s, onlinePanelPaint)
-        onlineBorderPaint.color = Palette.glassBorder
-        onlineBorderPaint.strokeWidth = 2f
-        canvas.drawRoundRect(rect, 35f * s, 35f * s, onlineBorderPaint)
-        val avatarCx = x + 35f * s
-        val avatarCy = y + h / 2f
-        drawAvatarCircle(canvas, onlineProfileAvatar, avatarCx, avatarCy, 28f * s, onlineProfileName)
-        onlineSmallPaint.textAlign = Paint.Align.LEFT
-        onlineSmallPaint.textSize = 24f * s
-        onlineSmallPaint.color = Color.WHITE
-        canvas.drawText(ellipsize(onlineProfileName, onlineSmallPaint, w - 96f * s),
-            x + 70f * s, y + 31f * s, onlineSmallPaint)
-        onlineSmallPaint.textSize = 19f * s
-        onlineSmallPaint.color = Palette.textLightGray
-        canvas.drawText("修改资料", x + 70f * s, y + 56f * s, onlineSmallPaint)
-        onlineSmallPaint.textAlign = Paint.Align.CENTER
-        target.add(ButtonRect("online_profile", rect, 0, 0, "online_profile"))
-    }
-
     private fun drawOnlineChoose(canvas: Canvas, target: MutableList<ButtonRect>) {
         val s = uiScale
-        onlineHeader(canvas, "联机对战", "返回主界面", "online_back", target, showProfileInHeader = true)
+        onlineHeader(canvas, "联机对战", "返回主界面", "online_back", target)
 
         // 统计面板
         val panelW = minOf(screenWidth - 80f * s, 980f * s)
@@ -3452,6 +3409,31 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val totalW = btnW * 2f + gap
         val startX = (screenWidth - totalW) / 2f
         val y = screenHeight / 2f + 10f * s
+
+        // 个人资料（先名字、再头像）：置于创建/加入按钮上方居中，无背景框，
+        // 尺寸按统计面板与按钮之间的空余高度自适应放大，点击名字或头像弹出资料修改
+        val areaTop = py + panelH + 14f * s
+        val areaBottom = y - 16f * s
+        val areaH = (areaBottom - areaTop).coerceAtLeast(90f * s)
+        val nameSize = (areaH * 0.24f).coerceIn(24f * s, 60f * s)
+        val nameGap = 12f * s
+        val avatarR = ((areaH - nameSize * 1.25f - nameGap) / 2f).coerceIn(30f * s, 130f * s)
+        val blockH = nameSize * 1.25f + nameGap + avatarR * 2f
+        val blockTop = (areaTop + (areaH - blockH) / 2f).coerceAtLeast(areaTop)
+        val centerX = screenWidth / 2f
+        onlineTextPaint.textSize = nameSize
+        onlineTextPaint.color = Color.WHITE
+        val shownName = ellipsize(onlineProfileName.ifBlank { "玩家" }, onlineTextPaint,
+            minOf(screenWidth - 120f * s, 560f * s))
+        drawTextWithShadow(canvas, shownName, centerX, blockTop + nameSize * 0.98f, onlineTextPaint)
+        val avatarCy = blockTop + nameSize * 1.25f + nameGap + avatarR
+        drawAvatarCircle(canvas, onlineProfileAvatar, centerX, avatarCy, avatarR, onlineProfileName)
+        // 点击区域：完整包住名字与头像（两者均触发资料修改弹窗）
+        val hitW = maxOf(onlineTextPaint.measureText(shownName), avatarR * 2f) + 32f * s
+        val hitRect = RectF(centerX - hitW / 2f, blockTop - 6f * s,
+            centerX + hitW / 2f, avatarCy + avatarR + 6f * s)
+        target.add(ButtonRect("online_profile", hitRect, 0, 0, "online_profile"))
+
         addOnlineButton(canvas, target, "创建房间", startX, y, btnW, btnH,
             Palette.btnGreen, Palette.btnGreenDark, "online_create", 56f * s)
         addOnlineButton(canvas, target, "加入房间", startX + btnW + gap, y, btnW, btnH,
@@ -3475,7 +3457,6 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private fun drawOnlineHost(canvas: Canvas, target: MutableList<ButtonRect>) {
         val s = uiScale
         onlineHeader(canvas, "创建房间", "退出房间", "online_room_back", target)
-        drawOnlineProfileButton(canvas, target)
 
         val seats = resolveHostSeats()
         val seatTop = 112f * s
@@ -3545,7 +3526,6 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private fun drawOnlineClient(canvas: Canvas, target: MutableList<ButtonRect>) {
         val s = uiScale
         onlineHeader(canvas, "加入房间", "退出房间", "online_room_back", target)
-        drawOnlineProfileButton(canvas, target)
 
         val connected = onlineLobby.connected
         val seats: List<SeatView> = if (connected && onlineLobby.seats.size >= 3) {
