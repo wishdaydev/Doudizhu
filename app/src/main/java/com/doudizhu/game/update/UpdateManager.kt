@@ -613,19 +613,21 @@ class UpdateManager(context: Context) {
                 }
                 verifyApk(part, release)
 
-                if (!isActive()) throw CancellationException()
-                finalFile.parentFile?.mkdirs()
-                if (finalFile.exists()) finalFile.delete()
-                if (!part.renameTo(finalFile)) {
-                    part.copyTo(finalFile, overwrite = true)
-                    part.delete()
-                }
-                if (isActive()) {
+                // 与 cancelDownload 共用锁：避免取消恰好发生在校验完成与落盘之间，
+                // 导致用户已取消却仍替换旧安装包/持久化新版本信息
+                synchronized(downloadLock) {
+                    if (!isActive()) throw CancellationException()
+                    finalFile.parentFile?.mkdirs()
+                    if (finalFile.exists()) finalFile.delete()
+                    if (!part.renameTo(finalFile)) {
+                        part.copyTo(finalFile, overwrite = true)
+                        part.delete()
+                    }
                     // 先持久化已校验安装包信息，保证后台下载完成后即使进程重启也能提示安装
                     saveReadyUpdate(release)
-                    mainHandler.post {
-                        if (isActive()) onResult(UpdateDownloadResult.Success(finalFile))
-                    }
+                }
+                mainHandler.post {
+                    if (isActive()) onResult(UpdateDownloadResult.Success(finalFile))
                 }
             } catch (_: CancellationException) {
                 part.delete()

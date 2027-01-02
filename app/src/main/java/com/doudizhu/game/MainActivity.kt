@@ -195,6 +195,8 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
     private var readyUpdateRelease: UpdateRelease? = null
     /** 当前正在后台下载的版本；非空表示下载弹窗已收起但下载线程继续 */
     private var backgroundDownloadRelease: UpdateRelease? = null
+    /** 已下载更新包因对局中/其它弹窗遮挡而尚未展示，关闭当前弹窗后需要补弹可安装提示 */
+    private var readyPromptPending = false
     private var updateDownloadSeq = 0
     private var updateLastErrorFromDownload = false
     private var downloadedApkFile: File? = null
@@ -531,6 +533,8 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                     downloadedApkFile = updateManager.readyApkFile()
                     if (isMainMenuReady() && gameSurfaceView.updateDialogPhase() == null) {
                         showReadyUpdate(release, updateManager.readyApkFile())
+                    } else {
+                        readyPromptPending = true
                     }
                 }
                 checkForUpdates(manual = false)
@@ -863,6 +867,7 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         gameSurfaceView.onUpdateDismiss = {
             pendingInstallAfterPermission = false
             gameSurfaceView.setUpdateState(null)
+            if (readyPromptPending) maybeShowPendingUpdate()
         }
         gameSurfaceView.onMainMenuEntered = {
             maybeShowPendingUpdate()
@@ -901,6 +906,7 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         manualUpdateCheckRequested = false
         pendingInstallAfterPermission = false
         gameSurfaceView.setUpdateState(null)
+        if (readyPromptPending) maybeShowPendingUpdate()
     }
 
     private fun handleUpdateCheckResult(result: UpdateCheckResult, manual: Boolean) {
@@ -929,17 +935,29 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             is UpdateCheckResult.Available -> {
                 val release = result.release
                 if (!manual && updateManager.isVersionSkipped(release.versionName)) return
-                // 已有同版本已校验安装包：直接进入可安装提示，不再提示重复下载
+                // 已有已校验安装包：同版本只由启动恢复/返回主界面/手动检查负责展示，
+                // 自动检测不得在用户点过“稍后”后立即把弹窗重新弹出来
                 val ready = readyUpdateRelease
-                if (ready != null && ready.versionName == release.versionName) {
-                    val file = updateManager.readyApkFile()
-                    if (file.exists()) {
-                        if (isMainMenuReady()) showReadyUpdate(release, file) else pendingUpdateRelease = release
+                if (ready != null) {
+                    if (ready.versionName == release.versionName) {
+                        val file = updateManager.readyApkFile()
+                        if (file.exists()) {
+                            if (manual) {
+                                if (isMainMenuReady()) showReadyUpdate(release, file)
+                                else pendingUpdateRelease = release
+                            }
+                            return
+                        }
+                        // 持久化安装包已丢失，清理残留后再按普通可用版本处理
+                        readyUpdateRelease = null
+                        downloadedApkFile = null
+                        readyPromptPending = false
+                        updateManager.clearReadyUpdate()
+                    } else if (!manual) {
+                        // 自动检测不覆盖已下载更新包的安装提示
                         return
                     }
                 }
-                // 自动检测不覆盖已下载更新包的安装提示
-                if (!manual && readyUpdateRelease != null) return
                 if (isMainMenuReady()) {
                     showUpdateAvailable(release)
                 } else {
@@ -966,6 +984,7 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
     /** 展示已下载并校验通过的更新包（后台下载完成/重启恢复/返回主界面时） */
     private fun showReadyUpdate(release: UpdateRelease, file: File = updateManager.readyApkFile()) {
         readyUpdateRelease = release
+        readyPromptPending = false
         currentUpdateRelease = release
         downloadedApkFile = file
         updateLastErrorFromDownload = false
@@ -991,7 +1010,12 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                 return
             }
             readyUpdateRelease = null
+            readyPromptPending = false
             downloadedApkFile = null
+            if (currentUpdateRelease?.versionName == ready.versionName) {
+                currentUpdateRelease = null
+            }
+            updateManager.clearReadyUpdate()
         }
         val release = pendingUpdateRelease ?: return
         pendingUpdateRelease = null
@@ -1072,8 +1096,11 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                             toast("后台下载完成，更新包已校验通过")
                             if (isMainMenuReady() && (dialogPhase == null || sameReleaseDialog)) {
                                 showReadyUpdate(release, result.apkFile)
+                            } else {
+                                readyPromptPending = true
                             }
                         } else {
+                            readyPromptPending = false
                             downloadedApkFile = result.apkFile
                             currentUpdateRelease = release
                             if (updateDownloadUiActive(release) ||
@@ -2076,6 +2103,9 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                     pendingInstallAfterPermission = false
                     gameSurfaceView.setUpdateState(null)
                 }
+            }
+            if (readyPromptPending && gameSurfaceView.updateDialogPhase() == null) {
+                maybeShowPendingUpdate()
             }
             return
         }
