@@ -565,6 +565,10 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         strokeWidth = 2f
         color = Color.argb(90, 255, 255, 255)
     }
+    private val updateScrollBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(120, 255, 255, 255)
+    }
 
     // 联机交互回调（由 MainActivity 注入）
     var onOnlineCreateRoom: (() -> Unit)? = null
@@ -582,7 +586,9 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
 
     // 应用内更新交互回调（由 MainActivity 注入）
     var onCheckUpdateRequested: (() -> Unit)? = null
+    var onUpdateCancelCheck: (() -> Unit)? = null
     var onUpdateDownloadRequested: (() -> Unit)? = null
+    var onUpdateBackgroundRequested: (() -> Unit)? = null
     var onUpdateSkipRequested: ((String) -> Unit)? = null
     var onUpdateLaterRequested: (() -> Unit)? = null
     var onUpdateCancelDownload: (() -> Unit)? = null
@@ -597,12 +603,33 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     /** 更新弹窗状态；为 null 表示不展示 */
     private var updateState: UpdateUiState? = null
 
+    // 更新日志滚动区域（AVAILABLE / READY 阶段支持上下滑动查看完整日志）
+    private val updateNotesRect = RectF()
+    private var updateNotesScrollPx = 0f
+    private var updateNotesMaxScrollPx = 0f
+    private var updateNotesDragging = false
+    private var updateNotesLastTouchY = 0f
+    private var updateNotesStateKey = ""
+
     fun setAppVersionName(versionName: String) {
         appVersionName = versionName
         refresh()
     }
 
     fun setUpdateState(state: UpdateUiState?) {
+        val newKey = state?.let {
+            "${it.phase}|${it.release?.versionName.orEmpty()}|" +
+                "${it.release?.displayNotes?.hashCode() ?: 0}|${it.release?.displayNotes?.length ?: 0}"
+        } ?: ""
+        if (newKey != updateNotesStateKey) {
+            updateNotesScrollPx = 0f
+            updateNotesDragging = false
+            updateNotesStateKey = newKey
+            if (state == null) {
+                updateNotesMaxScrollPx = 0f
+                updateNotesRect.setEmpty()
+            }
+        }
         updateState = state
         refresh()
     }
@@ -1318,6 +1345,14 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 lastDragX = x
                 lastDragY = y
                 dragHandled.clear()
+                // 更新日志区域可拖动滚动，优先于按钮点击处理
+                if (updateState != null && updateNotesMaxScrollPx > 0f &&
+                    updateNotesRect.contains(x, y)) {
+                    updateNotesDragging = true
+                    updateNotesLastTouchY = y
+                    pressedAction = null
+                    return true
+                }
                 // 检查按钮点击（记录动作而非索引，防止绘制线程重建按钮导致错位）
                 for (btn in currentButtons) {
                     if (btn.rect.contains(x, y)) {
@@ -1342,6 +1377,17 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                if (updateNotesDragging) {
+                    val dy = updateNotesLastTouchY - y
+                    updateNotesLastTouchY = y
+                    val target = (updateNotesScrollPx + dy)
+                        .coerceIn(0f, updateNotesMaxScrollPx)
+                    if (target != updateNotesScrollPx) {
+                        updateNotesScrollPx = target
+                        refresh()
+                    }
+                    return true
+                }
                 // 滑动选牌：位移超过阈值后切换选中/取消（滑到已选牌即取消）
                 if (isDragging && gameEngine.stateMachine.phase == GamePhase.PLAYING
                     && gameEngine.stateMachine.currentPlayerIndex == 0
@@ -1351,6 +1397,10 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                if (updateNotesDragging) {
+                    updateNotesDragging = false
+                    return true
+                }
                 // 处理按钮释放：仅当抬起时触点仍在按钮范围内才生效，滑出范围视为取消
                 val action = pressedAction
                 if (action != null) {
@@ -1379,6 +1429,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                updateNotesDragging = false
                 isDragging = false
                 lastDragCardIndex = -1
                 dragHandled.clear()
@@ -1711,8 +1762,14 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 confirmResetTarget = null
                 onCheckUpdateRequested?.invoke()
             }
+            action == "update_cancel_check" -> {
+                onUpdateCancelCheck?.invoke()
+            }
             action == "update_download" -> {
                 onUpdateDownloadRequested?.invoke()
+            }
+            action == "update_background" -> {
+                onUpdateBackgroundRequested?.invoke()
             }
             action == "update_skip" -> {
                 val version = updateState?.release?.versionName
@@ -3541,6 +3598,9 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val by = py + panelH - 98f * ms
         val gap = 18f * ms
 
+        updateNotesRect.setEmpty()
+        updateNotesMaxScrollPx = 0f
+
         fun singleButton(label: String, color: Int, pressed: Int, action: String) {
             val w = minOf(bw, 320f * ms)
             addOnlineButton(canvas, target, label, cx - w / 2f, by, w, bh,
@@ -3570,7 +3630,8 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             UpdatePhase.CHECKING -> {
                 updateCenterPaint.textSize = 32f * ms
                 updateCenterPaint.color = Color.parseColor("#CFD8DC")
-                canvas.drawText("正在检查最新版本...", cx, (contentTop + contentBottom) / 2f, updateCenterPaint)
+                canvas.drawText("正在检查最新版本...", cx, contentTop + 64f * ms, updateCenterPaint)
+                singleButton("取消", Palette.btnGray, Palette.btnGrayDark, "update_cancel_check")
             }
             UpdatePhase.UP_TO_DATE -> {
                 updateCenterPaint.textSize = 34f * ms
@@ -3593,20 +3654,12 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 if (sizeText.isNotEmpty()) {
                     updateBodyPaint.textSize = 25f * ms
                     updateBodyPaint.color = Color.parseColor("#90A4AE")
-                    canvas.drawText(sizeText, contentLeft, contentTop + 74f * ms, updateBodyPaint)
+                    canvas.drawText(sizeText, contentLeft, contentTop + 70f * ms, updateBodyPaint)
                 }
-
-                updateBodyPaint.textSize = 27f * ms
-                updateBodyPaint.color = Color.parseColor("#E0E0E0")
-                canvas.drawText("更新内容：", contentLeft, contentTop + 116f * ms, updateBodyPaint)
-                val notes = release?.displayNotes?.takeIf { it.isNotBlank() } ?: "暂无更新说明"
-                val lineH = 34f * ms
-                val notesTop = contentTop + 148f * ms
-                val maxLines = ((contentBottom - notesTop) / lineH).toInt().coerceAtLeast(1).coerceAtMost(5)
-                val lines = wrapText(notes, updateBodyPaint, contentW, maxLines)
-                lines.forEachIndexed { idx, line ->
-                    canvas.drawText(line, contentLeft, notesTop + idx * lineH, updateBodyPaint)
-                }
+                drawUpdateNotes(
+                    canvas, release,
+                    contentLeft, contentTop + 104f * ms, contentRight, contentBottom, ms
+                )
                 threeButtons(
                     "立即更新", Palette.btnGreen, Palette.btnGreenDark, "update_download",
                     "跳过此版本", Palette.btnGray, Palette.btnGrayDark, "update_skip",
@@ -3642,13 +3695,21 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 updateCenterPaint.textSize = 28f * ms
                 updateCenterPaint.color = Color.parseColor("#CFD8DC")
                 canvas.drawText(detail, cx, barTop + barH + 68f * ms, updateCenterPaint)
-                singleButton("取消下载", Palette.btnGray, Palette.btnGrayDark, "update_cancel_download")
+                updateCenterPaint.textSize = 24f * ms
+                updateCenterPaint.color = Color.parseColor("#90A4AE")
+                canvas.drawText("转入后台后继续下载，完成后可在主界面或下次启动时安装", cx,
+                    barTop + barH + 124f * ms, updateCenterPaint)
+                twoButtons(
+                    "后台更新", Palette.btnBlue, Palette.btnBlueDark, "update_background",
+                    "取消下载", Palette.btnGray, Palette.btnGrayDark, "update_cancel_download"
+                )
             }
             UpdatePhase.VERIFYING -> {
                 updateCenterPaint.textSize = 32f * ms
                 updateCenterPaint.color = Color.parseColor("#CFD8DC")
                 canvas.drawText("正在校验安装包，请稍候...", cx,
-                    (contentTop + contentBottom) / 2f, updateCenterPaint)
+                    contentTop + 64f * ms, updateCenterPaint)
+                singleButton("取消", Palette.btnGray, Palette.btnGrayDark, "update_cancel_download")
             }
             UpdatePhase.NEED_PERMISSION -> {
                 updateCenterPaint.textSize = 34f * ms
@@ -3663,13 +3724,17 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 )
             }
             UpdatePhase.READY -> {
-                updateCenterPaint.textSize = 34f * ms
+                updateCenterPaint.textSize = 32f * ms
                 updateCenterPaint.color = Color.parseColor("#A5D6A7")
-                canvas.drawText("更新包已下载并校验通过", cx, contentTop + 50f * ms, updateCenterPaint)
-                updateCenterPaint.textSize = 30f * ms
+                canvas.drawText("更新包已下载并校验通过", cx, contentTop + 36f * ms, updateCenterPaint)
+                updateCenterPaint.textSize = 29f * ms
                 updateCenterPaint.color = Color.WHITE
                 canvas.drawText("v${release?.versionName ?: ""} 可以安装了", cx,
-                    contentTop + 102f * ms, updateCenterPaint)
+                    contentTop + 78f * ms, updateCenterPaint)
+                drawUpdateNotes(
+                    canvas, release,
+                    contentLeft, contentTop + 104f * ms, contentRight, contentBottom, ms
+                )
                 twoButtons(
                     "立即安装", Palette.btnGreen, Palette.btnGreenDark, "update_install",
                     "稍后", Palette.btnGray, Palette.btnGrayDark, "update_later"
@@ -3697,6 +3762,100 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 }
             }
         }
+    }
+
+    /** 绘制可滚动更新日志：标题固定，正文超出时支持上下拖动并显示滚动条 */
+    private fun drawUpdateNotes(
+        canvas: Canvas,
+        release: UpdateRelease?,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        ms: Float
+    ) {
+        updateNotesRect.setEmpty()
+        updateNotesMaxScrollPx = 0f
+        val notes = release?.displayNotes?.takeIf { it.isNotBlank() } ?: "暂无更新日志"
+        updateBodyPaint.textAlign = Paint.Align.LEFT
+        updateBodyPaint.typeface = Typeface.DEFAULT_BOLD
+        updateBodyPaint.textSize = 27f * ms
+        updateBodyPaint.color = Color.parseColor("#E0E0E0")
+        canvas.drawText("更新日志", left, top + 27f * ms, updateBodyPaint)
+        updateBodyPaint.typeface = Typeface.DEFAULT
+
+        val scrollTop = top + 44f * ms
+        val scrollBottom = bottom
+        if (scrollBottom <= scrollTop) return
+        val areaH = scrollBottom - scrollTop
+        val lineH = 34f * ms
+        val textWidth = (right - left - 18f * ms).coerceAtLeast(1f)
+        updateBodyPaint.textSize = 27f * ms
+        updateBodyPaint.color = Color.parseColor("#E0E0E0")
+        val lines = wrapAllLines(notes, updateBodyPaint, textWidth)
+        val contentH = lines.size * lineH
+        val maxScroll = (contentH - areaH).coerceAtLeast(0f)
+        updateNotesRect.set(left, scrollTop, right, scrollBottom)
+        updateNotesMaxScrollPx = maxScroll
+
+        if (maxScroll > 0f) {
+            updateBodyPaint.textSize = 22f * ms
+            updateBodyPaint.color = Color.parseColor("#90A4AE")
+            val hint = "上下滑动查看全部"
+            val hintW = updateBodyPaint.measureText(hint)
+            canvas.drawText(hint, right - hintW, top + 25f * ms, updateBodyPaint)
+            updateBodyPaint.textSize = 27f * ms
+            updateBodyPaint.color = Color.parseColor("#E0E0E0")
+        }
+
+        updateNotesScrollPx = updateNotesScrollPx.coerceIn(0f, maxScroll)
+        canvas.save()
+        canvas.clipRect(updateNotesRect)
+        val firstBaseline = scrollTop + 28f * ms - updateNotesScrollPx
+        lines.forEachIndexed { idx, line ->
+            val baseline = firstBaseline + idx * lineH
+            if (baseline >= scrollTop - lineH && baseline <= scrollBottom + lineH) {
+                canvas.drawText(line, left, baseline, updateBodyPaint)
+            }
+        }
+        canvas.restore()
+
+        if (maxScroll > 0f) {
+            val trackW = 8f * ms
+            val thumbH = (areaH * areaH / contentH).coerceAtLeast(28f * ms).coerceAtMost(areaH)
+            val thumbTop = scrollTop + (areaH - thumbH) * (updateNotesScrollPx / maxScroll)
+            canvas.drawRoundRect(
+                RectF(right - trackW, thumbTop, right, thumbTop + thumbH),
+                trackW / 2f, trackW / 2f, updateScrollBarPaint
+            )
+        }
+    }
+
+    /** 完整换行（不截断），用于可滚动更新日志 */
+    private fun wrapAllLines(text: String, paint: Paint, maxWidth: Float): List<String> {
+        val norm = text.replace("\r\n", "\n").replace('\r', '\n').trim()
+        if (norm.isEmpty()) return emptyList()
+        val lines = ArrayList<String>()
+        var current = StringBuilder()
+        var i = 0
+        while (i < norm.length) {
+            val ch = norm[i]
+            if (ch == '\n') {
+                lines.add(current.toString())
+                current = StringBuilder()
+                i++
+                continue
+            }
+            val candidate = current.toString() + ch
+            if (current.isNotEmpty() && paint.measureText(candidate) > maxWidth) {
+                lines.add(current.toString())
+                current = StringBuilder()
+            }
+            current.append(ch)
+            i++
+        }
+        if (current.isNotEmpty() || lines.isEmpty()) lines.add(current.toString())
+        return lines
     }
 
     /** 按像素宽度逐字换行，最多保留 maxLines 行，超出时末行追加省略号 */

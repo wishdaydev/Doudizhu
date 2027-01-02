@@ -56,6 +56,7 @@ sealed class UpdateCheckResult {
     data class Available(val release: UpdateRelease) : UpdateCheckResult()
     object UpToDate : UpdateCheckResult()
     data class Failed(val message: String) : UpdateCheckResult()
+    object Cancelled : UpdateCheckResult()
 }
 
 sealed class UpdateDownloadResult {
@@ -118,6 +119,7 @@ class UpdateManager(context: Context) {
         private const val MAX_ATTEMPTS_PER_SOURCE = 3
         private const val CHECK_TIMEOUT_MS = 45_000L
         private const val MAX_JSON_BYTES = 1_000_000
+        private const val PREF_READY_RELEASE = "ready_release_json"
 
         private val NOTES_VERSION_RE =
             Regex("""(?im)^\s*versionName\s*:\s*v?([0-9]+\.[0-9]+\.[0-9]+)\s*$""")
@@ -138,6 +140,12 @@ class UpdateManager(context: Context) {
 
     @Volatile
     private var closed = false
+
+    @Volatile
+    private var activeCheckCancelled: AtomicBoolean? = null
+
+    @Volatile
+    private var activeCheckThread: Thread? = null
 
     @Volatile
     private var activeDownloadCancelled: AtomicBoolean? = null
@@ -165,32 +173,163 @@ class UpdateManager(context: Context) {
         prefs.edit().putString("skipped_version", versionName).apply()
     }
 
+    /** 已校验更新包固定保存位置（后台下载完成后持久化，重启应用仍可提示安装） */
+    fun readyApkFile(): File = File(File(appContext.filesDir, "updates"), "update.apk")
+
+    private fun serializeRelease(release: UpdateRelease): String {
+        val obj = JSONObject()
+        obj.put("versionName", release.versionName)
+        obj.put("downloadUrl", release.downloadUrl)
+        obj.put("source", release.source.name)
+        obj.put("displayNotes", release.displayNotes)
+        obj.put("sizeBytes", release.sizeBytes)
+        obj.put("sha256", release.sha256 ?: JSONObject.NULL)
+        obj.put("assetName", release.assetName)
+        return obj.toString()
+    }
+
+    private fun deserializeRelease(raw: String): UpdateRelease? {
+        return try {
+            val obj = JSONObject(raw)
+            val versionName = obj.optString("versionName", "").trim()
+            if (!AppVersion.isValid(versionName)) return null
+            val source = UpdateSource.values().firstOrNull { it.name == obj.optString("source") } ?: return null
+            val downloadUrl = obj.optString("downloadUrl", "")
+            val uri = Uri.parse(downloadUrl)
+            if (uri.scheme != "https" || uri.host != "github.com" ||
+                !uri.path.orEmpty().startsWith("/$GITHUB_OWNER/$GITHUB_REPO/releases/download/")
+            ) return null
+            val sha256 = if (obj.isNull("sha256")) null else {
+                obj.optString("sha256", "").takeIf { SHA256_RE.matches(it) }
+                    ?: return null
+            }
+            UpdateRelease(
+                versionName = versionName,
+                downloadUrl = downloadUrl,
+                source = source,
+                displayNotes = obj.optString("displayNotes", ""),
+                sizeBytes = obj.optLong("sizeBytes", 0L).coerceAtLeast(0L),
+                sha256 = sha256,
+                assetName = obj.optString("assetName", "")
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun saveReadyUpdate(release: UpdateRelease) {
+        try {
+            prefs.edit().putString(PREF_READY_RELEASE, serializeRelease(release)).commit()
+        } catch (_: Throwable) {}
+    }
+
+    /** 清除已下载更新包及其持久化信息（安装包失效/当前版本已不低于该版本时调用） */
+    fun clearReadyUpdate() {
+        try {
+            prefs.edit().remove(PREF_READY_RELEASE).apply()
+        } catch (_: Throwable) {}
+        try {
+            readyApkFile().delete()
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * 启动时恢复上次已校验通过的更新包：
+     * 校验版本仍高于当前应用、文件存在、大小/SHA-256/APK 信息与签名一致后回调 release，
+     * 否则清理失效缓存并回调 null。回调切回主线程。
+     */
+    fun restoreReadyUpdate(callback: (UpdateRelease?) -> Unit) {
+        val thread = Thread {
+            val release = try {
+                loadReadyRelease()
+            } catch (_: Throwable) {
+                clearReadyUpdate()
+                null
+            }
+            if (!closed) {
+                mainHandler.post { if (!closed) callback(release) }
+            }
+        }
+        thread.name = "update-restore"
+        thread.isDaemon = true
+        thread.start()
+    }
+
+    private fun loadReadyRelease(): UpdateRelease? {
+        val raw = prefs.getString(PREF_READY_RELEASE, null)
+        if (raw.isNullOrBlank()) {
+            // 没有元数据的残留 update.apk 无法确认来源，直接清理
+            try {
+                readyApkFile().takeIf { it.exists() }?.delete()
+            } catch (_: Throwable) {}
+            return null
+        }
+        val release = deserializeRelease(raw)
+        if (release == null || !AppVersion.isNewer(release.versionName, BuildConfig.VERSION_NAME)) {
+            clearReadyUpdate()
+            return null
+        }
+        val file = readyApkFile()
+        try {
+            if (!file.exists() || file.length() <= 0L) throw IOException("安装包不存在")
+            if (release.sizeBytes > 0L && file.length() != release.sizeBytes) {
+                throw IOException("安装包大小校验失败")
+            }
+            release.sha256?.let { expected ->
+                val actual = sha256File(file)
+                if (!actual.equals(expected, ignoreCase = true)) {
+                    throw IOException("安装包校验失败（SHA-256 不匹配）")
+                }
+            }
+            verifyApk(file, release)
+            return release
+        } catch (_: Throwable) {
+            clearReadyUpdate()
+            return null
+        }
+    }
+
     /**
      * 原始 GitHub 与 gh-proxy 两路并发请求最新正式 Release：
      * 每个源最多尝试 3 次，非法/错误响应一律忽略并重试；取最先返回的合法有效值。
      */
     fun checkForUpdate(callback: (UpdateCheckResult) -> Unit) {
-        Thread {
+        val cancelled = AtomicBoolean(false)
+        val thread = Thread {
             val result = try {
-                val release = fetchLatestRelease()
-                if (AppVersion.isNewer(release.versionName, BuildConfig.VERSION_NAME)) {
+                val release = fetchLatestRelease(cancelled)
+                if (cancelled.get()) {
+                    UpdateCheckResult.Cancelled
+                } else if (AppVersion.isNewer(release.versionName, BuildConfig.VERSION_NAME)) {
                     UpdateCheckResult.Available(release)
                 } else {
                     UpdateCheckResult.UpToDate
                 }
+            } catch (_: CancellationException) {
+                UpdateCheckResult.Cancelled
             } catch (t: Throwable) {
-                UpdateCheckResult.Failed(friendlyErrorMessage(t))
+                if (cancelled.get()) UpdateCheckResult.Cancelled
+                else UpdateCheckResult.Failed(friendlyErrorMessage(t))
             }
             if (!closed) {
                 mainHandler.post { if (!closed) callback(result) }
             }
-        }.apply {
-            name = "update-check"
-            isDaemon = true
-        }.start()
+        }
+        activeCheckCancelled = cancelled
+        activeCheckThread = thread
+        thread.name = "update-check"
+        thread.isDaemon = true
+        thread.start()
     }
 
-    private fun fetchLatestRelease(): UpdateRelease {
+    /** 取消正在进行的更新检测（含挂起的多源请求）；已取消的检测不会再触发 UI 流程 */
+    fun cancelCheck() {
+        activeCheckCancelled?.set(true)
+        activeCheckThread?.interrupt()
+    }
+
+    private fun fetchLatestRelease(cancelled: AtomicBoolean): UpdateRelease {
+        if (cancelled.get() || Thread.currentThread().isInterrupted) throw CancellationException()
         val sources = UpdateSource.values().toList()
         val pool = Executors.newFixedThreadPool(sources.size) { r ->
             Thread(r, "update-source").apply { isDaemon = true }
@@ -201,16 +340,24 @@ class UpdateManager(context: Context) {
             futures += completion.submit(Callable {
                 var lastError: Throwable? = null
                 for (attempt in 1..MAX_ATTEMPTS_PER_SOURCE) {
-                    if (Thread.currentThread().isInterrupted) throw CancellationException()
+                    if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                        throw CancellationException()
+                    }
                     var conn: HttpURLConnection? = null
                     try {
                         conn = openApiConnection(source.resolve(API_URL))
                         val body = readLimitedText(conn, MAX_JSON_BYTES)
+                        if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                            throw CancellationException()
+                        }
                         // 校验与版本号解析都在任务内完成；非法/错误结果抛出异常并进入下一次重试
                         return@Callable parseLatestRelease(body, source)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (t: Throwable) {
+                        if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                            throw CancellationException()
+                        }
                         lastError = t
                         if (attempt < MAX_ATTEMPTS_PER_SOURCE) {
                             try {
@@ -230,9 +377,15 @@ class UpdateManager(context: Context) {
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CHECK_TIMEOUT_MS)
             var lastError: Throwable? = null
             for (i in sources.indices) {
+                if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                    throw CancellationException()
+                }
                 val remaining = deadline - System.nanoTime()
                 if (remaining <= 0L) break
                 val future = completion.poll(remaining, TimeUnit.NANOSECONDS) ?: break
+                if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                    throw CancellationException()
+                }
                 try {
                     // parseLatestRelease 已在任务内完成全部合法性与版本号校验
                     return future.get()
@@ -244,8 +397,7 @@ class UpdateManager(context: Context) {
             }
             throw lastError ?: IOException("更新检测超时，请稍后重试")
         } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw IOException("更新检测已取消")
+            throw CancellationException()
         } finally {
             futures.forEach { it.cancel(true) }
             pool.shutdownNow()
@@ -469,6 +621,8 @@ class UpdateManager(context: Context) {
                     part.delete()
                 }
                 if (isActive()) {
+                    // 先持久化已校验安装包信息，保证后台下载完成后即使进程重启也能提示安装
+                    saveReadyUpdate(release)
                     mainHandler.post {
                         if (isActive()) onResult(UpdateDownloadResult.Success(finalFile))
                     }
@@ -649,6 +803,7 @@ class UpdateManager(context: Context) {
 
     fun shutdown() {
         closed = true
+        cancelCheck()
         cancelDownload()
         mainHandler.removeCallbacksAndMessages(null)
     }

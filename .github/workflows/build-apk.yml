@@ -26,7 +26,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1   # 仅拉取最新代码
+          fetch-depth: 0   # 需要完整提交历史与 tag 以生成更新日志
           ref: ${{ github.event.inputs.commit != '' && github.event.inputs.commit || github.ref }}
 
       - name: Set up JDK 17
@@ -109,9 +109,19 @@ jobs:
             PRERELEASE=()
           fi
           cp app/build/outputs/apk/debug/app-debug.apk "${APK}"
-          # Release notes 采用应用内更新可解析的机器可读字段；其余文本会展示在更新弹窗中
-          NOTES=$(printf 'versionName: %s\nversionCode: %s\nchannel: %s\ncommit: %s\nsha256: %s\n' \
-            "$VERSION_NAME" "$VERSION_CODE" "$CHANNEL" "$COMMIT" "$SHA256")
+          # 更新日志：取上一个 Release 到本次构建之间的提交；找不到可用 tag 时回退最近提交
+          PREV_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=1" --jq '.[0].tag_name // ""' 2>/dev/null || true)
+          CHANGELOG=""
+          if [ -n "$PREV_TAG" ] && git rev-parse -q --verify "refs/tags/${PREV_TAG}" >/dev/null 2>&1; then
+            CHANGELOG=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty='- %s' -n 30 || true)
+          fi
+          if [ -z "$CHANGELOG" ]; then
+            CHANGELOG=$(git log -n 15 --no-merges --pretty='- %s' || true)
+          fi
+          # Release notes 采用应用内更新可解析的机器可读字段；
+          # 元数据后的普通文本会作为更新日志展示在更新弹窗中
+          NOTES=$(printf 'versionName: %s\nversionCode: %s\nchannel: %s\ncommit: %s\nsha256: %s\n\n%s\n' \
+            "$VERSION_NAME" "$VERSION_CODE" "$CHANNEL" "$COMMIT" "$SHA256" "$CHANGELOG")
           gh release create "${TAG}" "${APK}" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${TITLE}" \
