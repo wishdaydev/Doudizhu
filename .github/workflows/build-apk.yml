@@ -11,10 +11,6 @@ on:
       - 'screenshoot/**'
   workflow_dispatch:
     inputs:
-      version_name:
-        description: "发布版本名称（留空则自动用构建时间 YYYYMMDDHHMM）"
-        required: false
-        default: ""
       commit:
         description: "构建所用的 commit hash（留空则使用触发时的 HEAD）"
         required: false
@@ -53,20 +49,36 @@ jobs:
       - name: Grant execute permission for Gradle wrapper
         run: chmod +x gradlew
 
-      - name: Determine app version
+      - name: Read version from version.properties
         id: ver
-        env:
-          TZ: Asia/Shanghai   # 使用北京时间（UTC+8）
         run: |
-          # 手动触发且填写了版本名称则用输入值；否则（push 或手动留空）取构建时间 YYYYMMDDHHMM
-          VER="${{ github.event.inputs.version_name }}"
-          [ -z "$VER" ] && VER=$(date +%Y%m%d%H%M)
-          echo "app_version=$VER" >> "$GITHUB_OUTPUT"
-          # versionCode 取 Unix 秒时间戳（单调、可编译、覆盖安装不冲突）
-          echo "app_version_code=$(date +%s)" >> "$GITHUB_OUTPUT"
+          VERSION_NAME=$(sed -n 's/^VERSION_NAME=//p' version.properties | head -n1 | tr -d '[:space:]')
+          if ! printf '%s' "$VERSION_NAME" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "version.properties 中的 VERSION_NAME 不合法: '$VERSION_NAME'（要求 X.Y.Z）" >&2
+            exit 1
+          fi
+          # versionCode 自动取构建时 Unix 秒时间戳，不参与业务版本比较
+          VERSION_CODE=$(date +%s)
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Determine release channel
+        id: channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 最新 Release 的 versionName 未变化时发布 beta（prerelease），
+          # 自动更新只读取 GitHub 正式 Release（/releases/latest），不会提示 beta。
+          LATEST_BODY=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=1" --jq '.[0].body // ""' 2>/dev/null || true)
+          LATEST_VERSION=$(printf '%s\n' "$LATEST_BODY" | sed -n 's/^versionName:[[:space:]]*//p' | head -n1 | tr -d '\r[:space:]')
+          if [ -n "$LATEST_VERSION" ] && [ "$LATEST_VERSION" = "${{ steps.ver.outputs.version_name }}" ]; then
+            echo "channel=beta" >> "$GITHUB_OUTPUT"
+          else
+            echo "channel=stable" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon -PappVersionName="${{ steps.ver.outputs.app_version }}" -PappVersionCode="${{ steps.ver.outputs.app_version_code }}"
+        run: ./gradlew assembleDebug --no-daemon -PappVersionName="${{ steps.ver.outputs.version_name }}" -PappVersionCode="${{ steps.ver.outputs.version_code }}"
 
       - name: Upload APK as artifact
         uses: actions/upload-artifact@v4
@@ -77,13 +89,32 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TZ: Asia/Shanghai   # 使用北京时间（UTC+8），与版本号保持一致
+          TZ: Asia/Shanghai
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          CHANNEL: ${{ steps.channel.outputs.channel }}
         run: |
-          # 发布标识统一使用版本名称（去掉此前多余的 DATE 时间戳），run_number 保证唯一
-          TAG="build-${{ steps.ver.outputs.app_version }}-${{ github.run_number }}"
-          APK="DouDiZhu-${{ steps.ver.outputs.app_version }}.apk"
+          SHA256=$(sha256sum app/build/outputs/apk/debug/app-debug.apk | awk '{print $1}')
+          COMMIT=$(git rev-parse --short=7 HEAD)
+          if [ "$CHANNEL" = "beta" ]; then
+            SUFFIX="beta.${{ github.run_number }}"
+            TAG="v${VERSION_NAME}-${SUFFIX}"
+            TITLE="DouDiZhu ${VERSION_NAME}-${SUFFIX}"
+            APK="DouDiZhu-${VERSION_NAME}-${SUFFIX}.apk"
+            PRERELEASE=(--prerelease)
+          else
+            TAG="v${VERSION_NAME}"
+            TITLE="DouDiZhu ${VERSION_NAME}"
+            APK="DouDiZhu-${VERSION_NAME}.apk"
+            PRERELEASE=()
+          fi
           cp app/build/outputs/apk/debug/app-debug.apk "${APK}"
+          # Release notes 采用应用内更新可解析的机器可读字段；其余文本会展示在更新弹窗中
+          NOTES=$(printf 'versionName: %s\nversionCode: %s\nchannel: %s\ncommit: %s\nsha256: %s\n' \
+            "$VERSION_NAME" "$VERSION_CODE" "$CHANNEL" "$COMMIT" "$SHA256")
           gh release create "${TAG}" "${APK}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "DouDiZhu ${{ steps.ver.outputs.app_version }}" \
-            --notes "commit: $(git rev-parse HEAD | cut -c1-7) | 版本: ${{ steps.ver.outputs.app_version }}"
+            --title "${TITLE}" \
+            --notes "${NOTES}" \
+            --target "$(git rev-parse HEAD)" \
+            "${PRERELEASE[@]}"

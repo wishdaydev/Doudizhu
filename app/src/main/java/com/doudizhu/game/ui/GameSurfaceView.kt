@@ -22,6 +22,10 @@ import com.doudizhu.game.net.ProfileStore
 import com.doudizhu.game.net.SeatNetStat
 import com.doudizhu.game.net.SeatView
 import com.doudizhu.game.state.GamePhase
+import com.doudizhu.game.update.UpdatePhase
+import com.doudizhu.game.update.UpdateRelease
+import com.doudizhu.game.update.UpdateUiState
+import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -535,6 +539,32 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         textAlign = Paint.Align.CENTER
         typeface = Typeface.DEFAULT
     }
+    // ===== 应用内更新弹窗画笔 =====
+    private val updateTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val updateBodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.LEFT
+        typeface = Typeface.DEFAULT
+    }
+    private val updateCenterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT
+    }
+    private val updateProgressBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(150, 55, 71, 79)
+    }
+    private val updateProgressFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Palette.btnGreen
+    }
+    private val updateProgressStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        color = Color.argb(90, 255, 255, 255)
+    }
 
     // 联机交互回调（由 MainActivity 注入）
     var onOnlineCreateRoom: (() -> Unit)? = null
@@ -549,6 +579,35 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     var onOnlineShareRequested: ((Boolean) -> Unit)? = null
     var onOnlineRematchRequested: (() -> Unit)? = null
     var onOnlineUiChanged: (() -> Unit)? = null
+
+    // 应用内更新交互回调（由 MainActivity 注入）
+    var onCheckUpdateRequested: (() -> Unit)? = null
+    var onUpdateDownloadRequested: (() -> Unit)? = null
+    var onUpdateSkipRequested: ((String) -> Unit)? = null
+    var onUpdateLaterRequested: (() -> Unit)? = null
+    var onUpdateCancelDownload: (() -> Unit)? = null
+    var onUpdateRetry: (() -> Unit)? = null
+    var onUpdateInstallNow: (() -> Unit)? = null
+    var onUpdateRequestPermission: (() -> Unit)? = null
+    var onUpdateDismiss: (() -> Unit)? = null
+    var onMainMenuEntered: (() -> Unit)? = null
+
+    /** 当前应用版本名（主界面左下角展示） */
+    private var appVersionName: String = ""
+    /** 更新弹窗状态；为 null 表示不展示 */
+    private var updateState: UpdateUiState? = null
+
+    fun setAppVersionName(versionName: String) {
+        appVersionName = versionName
+        refresh()
+    }
+
+    fun setUpdateState(state: UpdateUiState?) {
+        updateState = state
+        refresh()
+    }
+
+    fun updateDialogPhase(): UpdatePhase? = updateState?.phase
 
     private fun decodeAvatarCached(b64: String?): Bitmap? {
         if (b64.isNullOrEmpty()) return null
@@ -1544,6 +1603,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 hapticActionConfirm()
                 onOnlineExitRequested?.invoke()
                 exitOnlineToMenu()
+                onMainMenuEntered?.invoke()
             }
             action == "online_room_back" -> {
                 hapticActionConfirm()
@@ -1581,6 +1641,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     hapticActionConfirm()
                     onOnlineExitRequested?.invoke()
                     exitOnlineToMenu()
+                    onMainMenuEntered?.invoke()
                     return
                 }
                 // 返回主界面：同样作废在途的地主弹窗，防止旧回调串场触发新对局状态切换
@@ -1595,6 +1656,7 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 errorText = ""
                 hapticActionConfirm()
                 gameEngine.returnToMenu()
+                onMainMenuEntered?.invoke()
             }
             action == "open_settings" -> {
                 settingsOpen = true
@@ -1640,6 +1702,39 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             }
             action == "import_backup" -> {
                 onImportRequested?.invoke()
+            }
+            action == "check_update_manual" -> {
+                // 与关闭设置一致：先把未落盘的大师策略/思考时间保存，再关闭设置并检查更新
+                onMasterStrategyChange?.invoke(masterFarmerStrategy, masterHintStrategy)
+                onMasterThinkTimeChange?.invoke(masterThinkSeconds)
+                settingsOpen = false
+                confirmResetTarget = null
+                onCheckUpdateRequested?.invoke()
+            }
+            action == "update_download" -> {
+                onUpdateDownloadRequested?.invoke()
+            }
+            action == "update_skip" -> {
+                val version = updateState?.release?.versionName
+                if (!version.isNullOrBlank()) onUpdateSkipRequested?.invoke(version)
+            }
+            action == "update_later" -> {
+                onUpdateLaterRequested?.invoke()
+            }
+            action == "update_cancel_download" -> {
+                onUpdateCancelDownload?.invoke()
+            }
+            action == "update_retry" -> {
+                onUpdateRetry?.invoke()
+            }
+            action == "update_install" -> {
+                onUpdateInstallNow?.invoke()
+            }
+            action == "update_permission" -> {
+                onUpdateRequestPermission?.invoke()
+            }
+            action == "update_dismiss" -> {
+                onUpdateDismiss?.invoke()
             }
             action == "confirm_import" -> {
                 importConfirmPending = false
@@ -1703,6 +1798,9 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         recalcSizes()
 
         drawBackground(canvas)
+        if (gameEngine.stateMachine.phase == GamePhase.MENU && onlineScreen == OnlineScreen.NONE) {
+            drawMenuVersion(canvas)
+        }
         if (gameEngine.stateMachine.phase == GamePhase.MENU && onlineScreen != OnlineScreen.NONE) {
             drawOnlineUi(canvas, pendingButtons)
             currentButtons = pendingButtons
@@ -2617,7 +2715,12 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         when {
             // 主界面：难度选择（按钮大小为出牌按钮2倍，居中排列，点击直接进入对应难度）
             phase == GamePhase.MENU -> {
-            if (confirmResetTarget != null) {
+            val update = updateState
+            if (update != null) {
+                // 更新弹窗置顶（若设置窗口仍打开，作为不可交互背景保留视觉上下文）
+                if (settingsOpen) drawSettingsWindow(canvas, target, showButtons = false)
+                drawUpdateDialog(canvas, target, update)
+            } else if (confirmResetTarget != null) {
                 // 二次确认弹窗（叠加在设置窗口之上；设置窗口仅画面板不注册按钮，避免重叠误触）
                 drawSettingsWindow(canvas, target, showButtons = false)
                 drawConfirmDialog(canvas, target, confirmResetTarget!!)
@@ -2922,6 +3025,24 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
      * 主界面难度按钮（多行）：第 1 行模式名(大/加粗)，第 2、3 行统计(胜率/积分，不加粗)。
      * 点击区域与动作与普通按钮一致；统计与右上角同源 [modeStats]。
      */
+    /** 主界面左下角显示当前应用版本号（如 v3.0.0） */
+    private fun drawMenuVersion(canvas: Canvas) {
+        val version = appVersionName.trim()
+        if (version.isEmpty()) return
+        val ms = minOf(screenWidth / 1920f, screenHeight / 1080f).coerceIn(0.42f, 1.8f)
+        modeStatPaint.textAlign = Paint.Align.LEFT
+        modeStatPaint.textSize = 26f * ms
+        modeStatPaint.color = Color.argb(185, 214, 230, 218)
+        val text = "v$version"
+        val x = 24f * ms
+        val y = screenHeight - 18f * ms
+        modeStatPaint.color = Color.argb(90, 0, 0, 0)
+        canvas.drawText(text, x + 1.5f, y + 2f, modeStatPaint)
+        modeStatPaint.color = Color.argb(185, 214, 230, 218)
+        canvas.drawText(text, x, y, modeStatPaint)
+        modeStatPaint.textAlign = Paint.Align.CENTER
+    }
+
     /** 主界面标题区：主标题「斗地主」（金色带阴影）+ 细金线 + 副标题，位于卡片区上方居中 */
     private fun drawMenuTitle(canvas: Canvas, cardsTop: Float, ms: Float) {
         modeNamePaint.textSize = 92f * ms
@@ -3304,6 +3425,9 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         by += bh + 40f * ms
         addButton(canvas, target, "导入备份", bx, by, bw, bh,
             Palette.btnBlue, Palette.btnBlueDark, "import_backup")
+        by += bh + 40f * ms
+        addButton(canvas, target, "检查更新", bx, by, bw, bh,
+            Palette.btnOrange, Palette.btnOrangeDark, "check_update_manual")
     }
 
     /** 左面板：大师模式设置（两个策略开关，普通/大师二选一；去掉“策略”二字，底部仅保留一行说明） */
@@ -3377,6 +3501,250 @@ class GameSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         val rightPressed = if (rightSelected) Palette.btnGreenDark else Palette.bubbleFill
         addButton(canvas, target, leftLabel, x, y, w, h, leftColor, leftPressed, leftAction)
         addButton(canvas, target, rightLabel, x + w + gap, y, w, h, rightColor, rightPressed, rightAction)
+    }
+
+    /** 自绘应用内更新弹窗：覆盖检查中/已是最新/发现新版本/下载/校验/授权/可安装/失败全流程 */
+    private fun drawUpdateDialog(canvas: Canvas, target: MutableList<ButtonRect>, state: UpdateUiState) {
+        canvas.drawRect(0f, 0f, screenWidth.toFloat(), screenHeight.toFloat(), modalDimPaint)
+        val ms = modalScale()
+        val panelW = minOf(screenWidth * 0.86f, 940f * ms)
+        val panelH = minOf(screenHeight * 0.88f, 620f * ms)
+        val px = (screenWidth - panelW) / 2f
+        val py = (screenHeight - panelH) / 2f
+        val panel = RectF(px, py, px + panelW, py + panelH)
+        canvas.drawRoundRect(panel, 28f, 28f, panelPaint)
+        canvas.drawRoundRect(panel, 28f, 28f, panelBorderPaint)
+
+        val cx = px + panelW / 2f
+        val title = when (state.phase) {
+            UpdatePhase.CHECKING -> "检查更新"
+            UpdatePhase.UP_TO_DATE -> "检查更新"
+            UpdatePhase.AVAILABLE -> "发现新版本"
+            UpdatePhase.DOWNLOADING -> "下载更新"
+            UpdatePhase.VERIFYING -> "校验安装包"
+            UpdatePhase.NEED_PERMISSION -> "需要安装权限"
+            UpdatePhase.READY -> "安装更新"
+            UpdatePhase.ERROR -> "更新失败"
+        }
+        updateTitlePaint.textSize = 46f * ms
+        updateTitlePaint.color = Color.WHITE
+        canvas.drawText(title, cx, py + 74f * ms, updateTitlePaint)
+
+        val contentTop = py + 112f * ms
+        val contentBottom = py + panelH - 118f * ms
+        val contentLeft = px + 50f * ms
+        val contentRight = px + panelW - 50f * ms
+        val contentW = contentRight - contentLeft
+        val bw = panelW - 80f * ms
+        val bh = 74f * ms
+        val bx = px + 40f * ms
+        val by = py + panelH - 98f * ms
+        val gap = 18f * ms
+
+        fun singleButton(label: String, color: Int, pressed: Int, action: String) {
+            val w = minOf(bw, 320f * ms)
+            addOnlineButton(canvas, target, label, cx - w / 2f, by, w, bh,
+                color, pressed, action, 32f * ms)
+        }
+        fun twoButtons(
+            l1: String, c1: Int, p1: Int, a1: String,
+            l2: String, c2: Int, p2: Int, a2: String
+        ) {
+            val w = (bw - gap) / 2f
+            addOnlineButton(canvas, target, l1, bx, by, w, bh, c1, p1, a1, 32f * ms)
+            addOnlineButton(canvas, target, l2, bx + w + gap, by, w, bh, c2, p2, a2, 32f * ms)
+        }
+        fun threeButtons(
+            l1: String, c1: Int, p1: Int, a1: String,
+            l2: String, c2: Int, p2: Int, a2: String,
+            l3: String, c3: Int, p3: Int, a3: String
+        ) {
+            val w = (bw - gap * 2f) / 3f
+            addOnlineButton(canvas, target, l1, bx, by, w, bh, c1, p1, a1, 30f * ms)
+            addOnlineButton(canvas, target, l2, bx + w + gap, by, w, bh, c2, p2, a2, 30f * ms)
+            addOnlineButton(canvas, target, l3, bx + (w + gap) * 2f, by, w, bh, c3, p3, a3, 30f * ms)
+        }
+
+        val release = state.release
+        when (state.phase) {
+            UpdatePhase.CHECKING -> {
+                updateCenterPaint.textSize = 32f * ms
+                updateCenterPaint.color = Color.parseColor("#CFD8DC")
+                canvas.drawText("正在检查最新版本...", cx, (contentTop + contentBottom) / 2f, updateCenterPaint)
+            }
+            UpdatePhase.UP_TO_DATE -> {
+                updateCenterPaint.textSize = 34f * ms
+                updateCenterPaint.color = Color.WHITE
+                canvas.drawText("当前版本 v${state.currentVersion}", cx, contentTop + 64f * ms, updateCenterPaint)
+                updateCenterPaint.textSize = 30f * ms
+                updateCenterPaint.color = Color.parseColor("#A5D6A7")
+                canvas.drawText("已是最新版本", cx, contentTop + 124f * ms, updateCenterPaint)
+                singleButton("确定", Palette.btnBlue, Palette.btnBlueDark, "update_dismiss")
+            }
+            UpdatePhase.AVAILABLE -> {
+                updateCenterPaint.textSize = 34f * ms
+                updateCenterPaint.color = Palette.gold
+                val targetVersion = release?.versionName ?: ""
+                canvas.drawText("当前 v${state.currentVersion}  →  新版本 v$targetVersion",
+                    cx, contentTop + 34f * ms, updateCenterPaint)
+
+                val sizeText = release?.sizeBytes?.takeIf { it > 0L }
+                    ?.let { "安装包大小：${formatBytes(it)}" } ?: ""
+                if (sizeText.isNotEmpty()) {
+                    updateBodyPaint.textSize = 25f * ms
+                    updateBodyPaint.color = Color.parseColor("#90A4AE")
+                    canvas.drawText(sizeText, contentLeft, contentTop + 74f * ms, updateBodyPaint)
+                }
+
+                updateBodyPaint.textSize = 27f * ms
+                updateBodyPaint.color = Color.parseColor("#E0E0E0")
+                canvas.drawText("更新内容：", contentLeft, contentTop + 116f * ms, updateBodyPaint)
+                val notes = release?.displayNotes?.takeIf { it.isNotBlank() } ?: "暂无更新说明"
+                val lineH = 34f * ms
+                val notesTop = contentTop + 148f * ms
+                val maxLines = ((contentBottom - notesTop) / lineH).toInt().coerceAtLeast(1).coerceAtMost(5)
+                val lines = wrapText(notes, updateBodyPaint, contentW, maxLines)
+                lines.forEachIndexed { idx, line ->
+                    canvas.drawText(line, contentLeft, notesTop + idx * lineH, updateBodyPaint)
+                }
+                threeButtons(
+                    "立即更新", Palette.btnGreen, Palette.btnGreenDark, "update_download",
+                    "跳过此版本", Palette.btnGray, Palette.btnGrayDark, "update_skip",
+                    "稍后", Palette.btnBlue, Palette.btnBlueDark, "update_later"
+                )
+            }
+            UpdatePhase.DOWNLOADING -> {
+                updateCenterPaint.textSize = 32f * ms
+                updateCenterPaint.color = Color.WHITE
+                canvas.drawText("正在下载 v${release?.versionName ?: ""}", cx,
+                    contentTop + 34f * ms, updateCenterPaint)
+
+                val progress = if (state.progress < 0f) 0f else state.progress.coerceIn(0f, 1f)
+                val barTop = contentTop + 76f * ms
+                val barH = 28f * ms
+                val bar = RectF(contentLeft, barTop, contentRight, barTop + barH)
+                canvas.drawRoundRect(bar, 14f * ms, 14f * ms, updateProgressBgPaint)
+                if (progress > 0f) {
+                    canvas.save()
+                    canvas.clipRect(bar.left, bar.top, bar.left + bar.width() * progress, bar.bottom)
+                    canvas.drawRoundRect(bar, 14f * ms, 14f * ms, updateProgressFillPaint)
+                    canvas.restore()
+                }
+                canvas.drawRoundRect(bar, 14f * ms, 14f * ms, updateProgressStrokePaint)
+
+                val total = if (state.totalBytes > 0L) state.totalBytes else release?.sizeBytes ?: 0L
+                val percent = if (state.progress >= 0f) "${(progress * 100f).toInt()}%" else "下载中"
+                val detail = if (total > 0L) {
+                    "$percent   ${formatBytes(state.downloadedBytes)} / ${formatBytes(total)}"
+                } else {
+                    "$percent   ${formatBytes(state.downloadedBytes)}"
+                }
+                updateCenterPaint.textSize = 28f * ms
+                updateCenterPaint.color = Color.parseColor("#CFD8DC")
+                canvas.drawText(detail, cx, barTop + barH + 68f * ms, updateCenterPaint)
+                singleButton("取消下载", Palette.btnGray, Palette.btnGrayDark, "update_cancel_download")
+            }
+            UpdatePhase.VERIFYING -> {
+                updateCenterPaint.textSize = 32f * ms
+                updateCenterPaint.color = Color.parseColor("#CFD8DC")
+                canvas.drawText("正在校验安装包，请稍候...", cx,
+                    (contentTop + contentBottom) / 2f, updateCenterPaint)
+            }
+            UpdatePhase.NEED_PERMISSION -> {
+                updateCenterPaint.textSize = 34f * ms
+                updateCenterPaint.color = Color.WHITE
+                canvas.drawText("需要允许安装未知应用", cx, contentTop + 50f * ms, updateCenterPaint)
+                updateCenterPaint.textSize = 28f * ms
+                updateCenterPaint.color = Color.parseColor("#CFD8DC")
+                canvas.drawText("授权后将自动继续安装最新版本", cx, contentTop + 102f * ms, updateCenterPaint)
+                twoButtons(
+                    "去授权", Palette.btnOrange, Palette.btnOrangeDark, "update_permission",
+                    "取消", Palette.btnGray, Palette.btnGrayDark, "update_later"
+                )
+            }
+            UpdatePhase.READY -> {
+                updateCenterPaint.textSize = 34f * ms
+                updateCenterPaint.color = Color.parseColor("#A5D6A7")
+                canvas.drawText("更新包已下载并校验通过", cx, contentTop + 50f * ms, updateCenterPaint)
+                updateCenterPaint.textSize = 30f * ms
+                updateCenterPaint.color = Color.WHITE
+                canvas.drawText("v${release?.versionName ?: ""} 可以安装了", cx,
+                    contentTop + 102f * ms, updateCenterPaint)
+                twoButtons(
+                    "立即安装", Palette.btnGreen, Palette.btnGreenDark, "update_install",
+                    "稍后", Palette.btnGray, Palette.btnGrayDark, "update_later"
+                )
+            }
+            UpdatePhase.ERROR -> {
+                val msg = state.message.ifBlank { "更新失败，请稍后重试" }
+                updateBodyPaint.textSize = 29f * ms
+                updateBodyPaint.color = Color.parseColor("#FFCDD2")
+                val lines = wrapText(msg, updateBodyPaint, contentW, 4)
+                val lineH = 38f * ms
+                val blockH = lines.size * lineH
+                val startY = (contentTop + contentBottom) / 2f - blockH / 2f + 28f * ms
+                lines.forEachIndexed { idx, line ->
+                    val tw = updateBodyPaint.measureText(line)
+                    canvas.drawText(line, cx - tw / 2f, startY + idx * lineH, updateBodyPaint)
+                }
+                if (state.canRetry) {
+                    twoButtons(
+                        "重试", Palette.btnGreen, Palette.btnGreenDark, "update_retry",
+                        "关闭", Palette.btnGray, Palette.btnGrayDark, "update_dismiss"
+                    )
+                } else {
+                    singleButton("关闭", Palette.btnGray, Palette.btnGrayDark, "update_dismiss")
+                }
+            }
+        }
+    }
+
+    /** 按像素宽度逐字换行，最多保留 maxLines 行，超出时末行追加省略号 */
+    private fun wrapText(text: String, paint: Paint, maxWidth: Float, maxLines: Int): List<String> {
+        if (maxLines <= 0) return emptyList()
+        val norm = text.replace("\r\n", "\n").replace('\r', '\n').trim()
+        if (norm.isEmpty()) return emptyList()
+        val lines = ArrayList<String>(maxLines)
+        var current = StringBuilder()
+        var truncated = false
+        var i = 0
+        while (i < norm.length) {
+            val ch = norm[i]
+            if (ch == '\n') {
+                if (lines.size >= maxLines) { truncated = true; break }
+                lines.add(current.toString())
+                current = StringBuilder()
+                i++
+                continue
+            }
+            val candidate = current.toString() + ch
+            if (current.isNotEmpty() && paint.measureText(candidate) > maxWidth) {
+                if (lines.size >= maxLines) { truncated = true; break }
+                lines.add(current.toString())
+                current = StringBuilder()
+                if (lines.size >= maxLines) { truncated = true; break }
+            }
+            current.append(ch)
+            i++
+        }
+        if (!truncated && current.isNotEmpty()) {
+            if (lines.size < maxLines) lines.add(current.toString()) else truncated = true
+        }
+        if (truncated && lines.isNotEmpty()) {
+            val last = lines[lines.size - 1]
+            lines[lines.size - 1] = if (last.length > 1) last.dropLast(1) + "…" else "…"
+        }
+        return lines
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes <= 0L) return "0 B"
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
+        return String.format(Locale.US, "%.2f GB", mb / 1024.0)
     }
 
     /** 二次确认弹窗：确认/取消重置某模式统计（整体随 modalScale 缩放，与设置窗口一致） */
