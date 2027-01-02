@@ -1,24 +1,50 @@
 package com.doudizhu.game
 
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import com.doudizhu.game.logic.GameEngine
 import com.doudizhu.game.logic.GameEngineCallback
+import com.doudizhu.game.logic.OnlineActionSender
+import com.doudizhu.game.logic.OnlineRole
 import com.doudizhu.game.model.Card
 import com.doudizhu.game.model.CardGroup
 import com.doudizhu.game.model.CardType
 import com.doudizhu.game.model.Difficulty
+import com.doudizhu.game.net.GameSync
+import com.doudizhu.game.net.LobbyState
+import com.doudizhu.game.net.OnlineController
+import com.doudizhu.game.net.ProfileStore
+import com.doudizhu.game.net.SeatNetStat
+import com.doudizhu.game.net.SeatView
+import com.doudizhu.game.state.GamePhase
 import com.doudizhu.game.ui.GameSurfaceView
+import com.doudizhu.game.update.UpdateCheckResult
+import com.doudizhu.game.update.UpdateDownloadResult
+import com.doudizhu.game.update.UpdateManager
+import com.doudizhu.game.update.UpdatePhase
+import com.doudizhu.game.update.UpdateRelease
+import com.doudizhu.game.update.UpdateUiState
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -49,11 +75,14 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         Difficulty.NORMAL to GameStats(),
         Difficulty.MASTER to GameStats()
     )
+    /** 联机模式独立统计（总积分/总胜率/地主农民胜率），独立持久化并纳入备份 */
+    private var onlineStats = GameStats()
 
     /** 统计持久化：使用 Activity 级 SharedPreferences，进程重启后仍能恢复 */
     private val statsPrefs by lazy { getPreferences(MODE_PRIVATE) }
 
     private fun statKey(mode: Difficulty, suffix: String) = "${mode.name.lowercase()}_$suffix"
+    private fun onlineStatKey(suffix: String) = "online_$suffix"
 
     private fun loadStats() {
         for (mode in stats.keys) {
@@ -67,6 +96,13 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             st.farmerGames = statsPrefs.getInt(statKey(mode, "fg"), 0)
             st.farmerWins = statsPrefs.getInt(statKey(mode, "fw"), 0)
         }
+        onlineStats.score = statsPrefs.getInt(onlineStatKey("score"), 0)
+        onlineStats.games = statsPrefs.getInt(onlineStatKey("games"), 0)
+        onlineStats.wins = statsPrefs.getInt(onlineStatKey("wins"), 0)
+        onlineStats.landlordGames = statsPrefs.getInt(onlineStatKey("lg"), 0)
+        onlineStats.landlordWins = statsPrefs.getInt(onlineStatKey("lw"), 0)
+        onlineStats.farmerGames = statsPrefs.getInt(onlineStatKey("fg"), 0)
+        onlineStats.farmerWins = statsPrefs.getInt(onlineStatKey("fw"), 0)
     }
 
     private fun saveStats() {
@@ -80,8 +116,23 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                 putInt(statKey(mode, "fg"), st.farmerGames)
                 putInt(statKey(mode, "fw"), st.farmerWins)
             }
+            putInt(onlineStatKey("score"), onlineStats.score)
+            putInt(onlineStatKey("games"), onlineStats.games)
+            putInt(onlineStatKey("wins"), onlineStats.wins)
+            putInt(onlineStatKey("lg"), onlineStats.landlordGames)
+            putInt(onlineStatKey("lw"), onlineStats.landlordWins)
+            putInt(onlineStatKey("fg"), onlineStats.farmerGames)
+            putInt(onlineStatKey("fw"), onlineStats.farmerWins)
             apply()
         }
+    }
+
+    private fun applyOnlineStatsToUi() {
+        gameSurfaceView.setOnlineStats(
+            onlineStats.score, onlineStats.games, onlineStats.wins,
+            onlineStats.landlordGames, onlineStats.landlordWins,
+            onlineStats.farmerGames, onlineStats.farmerWins
+        )
     }
 
     /** 大师模式 AI 策略持久化（独立文件，与普通统计无关） */
@@ -110,6 +161,74 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         }
     }
 
+    // ===== 联机模式状态与网络控制器 =====
+    private lateinit var profileStore: ProfileStore
+    private lateinit var onlineController: OnlineController
+    private var rootContainer: FrameLayout? = null
+    private var joinInput: EditText? = null
+    private var latestLobby: LobbyState = LobbyState()
+    private var latestHostStats: List<SeatNetStat> = emptyList()
+    private var onlineAvatarsByView: Array<String?> = arrayOfNulls(3)
+    private var onlineInGame = false
+    private var onlineRoundActive = false
+    private var onlineRoundId = 0
+    private var onlineHostLastWinner = -1
+    private var onlineHostLastLandlordWin = false
+    private var clientSelfSeat = -1
+    /** 客户端收到主机事件时的待处理队列（发牌展示/首位叫分弹窗期间到达的远端事件先缓存） */
+    private val pendingClientEvents = ArrayDeque<Pair<String, JSONObject>>()
+    private var clientRemoteReady = false
+    /** 正在按序回放开局/重连后积压的远端事件（追赶阶段不弹 1.5s 地主弹窗） */
+    private var clientFlushingEvents = false
+    /** 已结算（按局号去重，防止重连快照与结算事件重复记账） */
+    private var clientSettledRoundId = -1
+    private var clientRoundId = 0
+
+    // ===== 应用内更新状态 =====
+    private lateinit var updateManager: UpdateManager
+    private var updateCheckRunning = false
+    private var updateCheckSeq = 0
+    private var manualUpdateCheckRequested = false
+    private var pendingUpdateRelease: UpdateRelease? = null
+    private var currentUpdateRelease: UpdateRelease? = null
+    /** 已下载并校验通过、等待用户安装的版本（后台下载/重启恢复后持久保留） */
+    private var readyUpdateRelease: UpdateRelease? = null
+    /** 当前正在后台下载的版本；非空表示下载弹窗已收起但下载线程继续 */
+    private var backgroundDownloadRelease: UpdateRelease? = null
+    /** 已下载更新包因对局中/其它弹窗遮挡而尚未展示，关闭当前弹窗后需要补弹可安装提示 */
+    private var readyPromptPending = false
+    private var updateDownloadSeq = 0
+    private var updateLastErrorFromDownload = false
+    private var downloadedApkFile: File? = null
+    private var pendingInstallAfterPermission = false
+
+    private val clientActionSender = object : OnlineActionSender {
+        override fun sendBid(score: Int) {
+            onlineController.clientSendAction("bid") { it.put("score", score) }
+        }
+        override fun sendPlay(cards: List<Card>) {
+            onlineController.clientSendAction("play") { it.put("cards", GameSync.encodeCards(cards)) }
+        }
+        override fun sendPass() {
+            onlineController.clientSendAction("pass")
+        }
+    }
+
+    /** 头像选择器：系统文件选择器，无需存储权限；选中后自动中心裁剪为正方形并持久化 */
+    private val avatarPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        uri ?: return@registerForActivityResult
+        val bmp = profileStore.importAvatar(uri)
+        if (bmp == null) {
+            toast("头像读取失败")
+        } else {
+            gameSurfaceView.setLocalProfile(profileStore.name, bmp)
+            syncProfileToOnline()
+            toast("头像已更新")
+        }
+    }
+
     // ===== 备份与还原（SAF：无需存储权限，文件存于用户自选位置，重装后可导入） =====
 
     /** 导出：启动系统「创建文档」选择器，由用户选择保存位置与文件名 */
@@ -134,8 +253,8 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
     /** 组装备份 JSON（设置 + 双模式统计） */
     private fun buildBackupJson(): String {
         val root = JSONObject()
-        // schema=2 起新增 landlord*/farmer* 分角色子桶；旧 schema=1 备份不含子桶，导入时按 0 处理
-        root.put("schema", 2)
+        // schema=2 起新增 landlord*/farmer* 分角色子桶；schema=3 起新增 ONLINE 联机统计
+        root.put("schema", 3)
         root.put("appVersion", BuildConfig.VERSION_NAME)
         root.put("exportedAt", SimpleDateFormat("yyyyMMddHHmm", Locale.getDefault()).format(Date()))
         val settings = JSONObject()
@@ -155,6 +274,15 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             o.put("fw", st.farmerWins)
             statsObj.put(mode.name, o)
         }
+        val onlineObj = JSONObject()
+        onlineObj.put("score", onlineStats.score)
+        onlineObj.put("games", onlineStats.games)
+        onlineObj.put("wins", onlineStats.wins)
+        onlineObj.put("lg", onlineStats.landlordGames)
+        onlineObj.put("lw", onlineStats.landlordWins)
+        onlineObj.put("fg", onlineStats.farmerGames)
+        onlineObj.put("fw", onlineStats.farmerWins)
+        statsObj.put("ONLINE", onlineObj)
         root.put("stats", statsObj)
         return root.toString(2)
     }
@@ -162,7 +290,8 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
     /** 解析备份 JSON，校验 schema 与取值范围；失败时抛异常 */
     private data class ImportedBackup(
         val farmer: Difficulty, val hint: Difficulty, val sec: Int,
-        val stats: Map<Difficulty, GameStats>
+        val stats: Map<Difficulty, GameStats>,
+        val online: GameStats?
     )
 
     private fun parseBackupJson(text: String): ImportedBackup {
@@ -170,7 +299,7 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         // 兼容：schema=1 为旧备份（仅含总胜率/总积分，无分角色子桶）；
         // schema=2 新增 landlord*/farmer* 子桶。两者均支持导入。
         val schema = root.optInt("schema", 1)
-        if (schema !in 1..2) throw IllegalArgumentException("不支持的备份格式")
+        if (schema !in 1..3) throw IllegalArgumentException("不支持的备份格式")
         val settings = root.getJSONObject("settings")
         val farmer = Difficulty.valueOf(settings.optString("farmer_teammate_strategy", Difficulty.NORMAL.name))
         val hint = Difficulty.valueOf(settings.optString("player_hint_strategy", Difficulty.NORMAL.name))
@@ -187,7 +316,14 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                 )
             }
         }
-        return ImportedBackup(farmer, hint, sec, imported)
+        val online = if (statsObj.has("ONLINE")) {
+            val o = statsObj.getJSONObject("ONLINE")
+            GameStats(
+                o.optInt("score", 0), o.optInt("games", 0), o.optInt("wins", 0),
+                o.optInt("lg", 0), o.optInt("lw", 0), o.optInt("fg", 0), o.optInt("fw", 0)
+            )
+        } else null
+        return ImportedBackup(farmer, hint, sec, imported, online)
     }
 
     private fun exportBackup(uri: Uri) {
@@ -238,6 +374,7 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         playerHintStrategy = data.hint
         masterThinkSeconds = data.sec
         for ((m, st) in data.stats) stats[m] = st
+        data.online?.let { onlineStats = it }
         saveMasterStrategy()
         saveStats()
         gameEngine.farmerTeammateStrategy = data.farmer
@@ -246,6 +383,7 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         gameSurfaceView.setMasterStrategy(data.farmer, data.hint)
         gameSurfaceView.setMasterThinkSeconds(data.sec)
         for ((m, st) in stats) gameSurfaceView.setModeStats(m, st.score, st.games, st.wins, st.landlordGames, st.landlordWins, st.farmerGames, st.farmerWins)
+        applyOnlineStatsToUi()
         toast("已导入备份")
     }
 
@@ -277,6 +415,9 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         // 创建游戏视图（放在沉浸设置之前：先完成 setContentView/sub-decor 初始化，
         // 之后的 WindowCompat.setDecorFitsSystemWindows 等调用不会再触发 feature 冲突）
         gameSurfaceView = GameSurfaceView(this)
+        profileStore = ProfileStore(this)
+        onlineController = OnlineController()
+        updateManager = UpdateManager(this)
 
         // 初始化游戏引擎
         gameEngine = GameEngine()
@@ -285,7 +426,13 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         for ((mode, st) in stats) {
             gameSurfaceView.setModeStats(mode, st.score, st.games, st.wins, st.landlordGames, st.landlordWins, st.farmerGames, st.farmerWins)
         }
+        applyOnlineStatsToUi()
         gameSurfaceView.setDisplayMode(Difficulty.NORMAL)
+        gameSurfaceView.setLocalProfile(profileStore.name, profileStore.getAvatar())
+        gameSurfaceView.setAppVersionName(BuildConfig.VERSION_NAME)
+        setupOnlineController()
+        setupOnlineCallbacks()
+        setupUpdateCallbacks()
 
         // 主界面设置：重置某模式统计数据（清零并持久化）
         gameSurfaceView.onResetStats = { mode ->
@@ -297,6 +444,16 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             saveStats()
             // 重置必须把子桶也显式清零（不依赖默认值），否则分角色统计会残留
             gameSurfaceView.setModeStats(mode, 0, 0, 0, 0, 0, 0, 0)
+            gameSurfaceView.refresh()
+        }
+
+        // 主界面设置：重置联机统计数据（清零并持久化，与普通/大师相互独立）
+        gameSurfaceView.onResetOnlineStats = {
+            onlineStats.score = 0; onlineStats.games = 0; onlineStats.wins = 0
+            onlineStats.landlordGames = 0; onlineStats.landlordWins = 0
+            onlineStats.farmerGames = 0; onlineStats.farmerWins = 0
+            saveStats()
+            applyOnlineStatsToUi()
             gameSurfaceView.refresh()
         }
 
@@ -330,13 +487,59 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         gameSurfaceView.onImportRequested = { launchImportBackup() }
         gameSurfaceView.onImportConfirmed = { applyImportedBackup() }
 
-        setContentView(gameSurfaceView)
+        // 根布局：SurfaceView + 客户端地址输入 EditText 覆盖层
+        val root = FrameLayout(this)
+        root.addView(gameSurfaceView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val et = EditText(this).apply {
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#90A4AE"))
+            hint = "192.168.1.5:28888"
+            textSize = 18f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            setBackgroundColor(Color.TRANSPARENT)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            visibility = View.GONE
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                    hideJoinKeyboard()
+                    onlineConnectFromInput()
+                    true
+                } else false
+            }
+        }
+        root.addView(et, FrameLayout.LayoutParams(0, 0).apply {
+            gravity = Gravity.TOP or Gravity.START
+        })
+        joinInput = et
+        rootContainer = root
+        setContentView(root)
 
         // 沉浸式 + 挖孔屏适配：让内容延伸到刘海/挖孔区域，横屏无黑边。
         // 必须放在 setContentView 之后：WindowCompat.setDecorFitsSystemWindows
         // 会触发 AppCompat ensureSubDecor，若在 requestWindowFeature 之前调用
         // 会导致后续 requestFeature 抛异常（打开即闪退）。
         applyImmersiveFullscreen()
+
+        // 启动后先恢复已下载并校验通过的更新包（后台下载完成/重启后提示安装），
+        // 随后自动检测 GitHub 最新正式版本（不阻塞启动；结果在后台返回）
+        gameSurfaceView.post {
+            updateManager.restoreReadyUpdate { release ->
+                if (release != null) {
+                    readyUpdateRelease = release
+                    currentUpdateRelease = release
+                    downloadedApkFile = updateManager.readyApkFile()
+                    if (isMainMenuReady() && gameSurfaceView.updateDialogPhase() == null) {
+                        showReadyUpdate(release, updateManager.readyApkFile())
+                    } else {
+                        readyPromptPending = true
+                    }
+                }
+                checkForUpdates(manual = false)
+            }
+        }
     }
 
     /**
@@ -423,26 +626,1210 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         if (hasFocus) applyImmersiveFullscreen()
     }
 
+    // ==================== 联机模式 ====================
+
+    private fun setupOnlineController() {
+        onlineController.listener = object : OnlineController.Listener {
+            override fun onLobbyChanged(state: LobbyState) {
+                latestLobby = state
+                if (onlineController.role == OnlineController.Role.CLIENT && state.selfSeat in 0..2) {
+                    clientSelfSeat = state.selfSeat
+                }
+                gameSurfaceView.setOnlineLobby(state)
+                if (onlineInGame) syncOnlineGameFromLobby()
+                updateJoinInputOverlay()
+            }
+
+            override fun onNetStatsChanged(stats: List<SeatNetStat>) {
+                latestHostStats = stats
+                gameSurfaceView.setOnlineNetStats(stats)
+                if (onlineInGame) {
+                    gameSurfaceView.setOnlineGameStatsByView(rotateStatsToView(stats))
+                }
+            }
+
+            override fun onConnectionChanged(connected: Boolean, message: String) {
+                gameSurfaceView.setOnlineStatus(message)
+                if (connected || message.startsWith("连接失败")) toast(message)
+                if (!connected && !onlineInGame && (message.startsWith("连接失败") || message.startsWith("连接已断开"))) {
+                    // 大厅连接失败/断开：恢复单机引擎状态，避免残留 CLIENT 角色影响后续流程
+                    if (onlineController.role == OnlineController.Role.NONE) {
+                        gameEngine.onlineRole = OnlineRole.NONE
+                        gameEngine.onlineActions = null
+                        clientSelfSeat = -1
+                    }
+                }
+                updateJoinInputOverlay()
+            }
+
+            override fun onHostClientAction(seat: Int, msg: JSONObject) {
+                if (onlineController.role != OnlineController.Role.HOST) return
+                when (msg.optString("t")) {
+                    "bid" -> gameEngine.submitBid(seat, msg.optInt("score", 0))
+                    "play" -> gameEngine.submitPlay(seat, GameSync.decodeCards(msg.optJSONArray("cards")))
+                    "pass" -> gameEngine.submitPass(seat)
+                    "rematch_req" -> {
+                        val phase = gameEngine.stateMachine.phase
+                        if (phase == GamePhase.GAME_OVER || phase == GamePhase.SETTLING) {
+                            hostStartNewRound()
+                        }
+                    }
+                }
+            }
+
+            override fun onClientGameEvent(type: String, msg: JSONObject) {
+                handleClientGameEvent(type, msg)
+            }
+
+            override fun onSeatTimeout(seat: Int) {
+                if (onlineController.role != OnlineController.Role.HOST) return
+                if (onlineRoundActive) {
+                    gameEngine.onSeatOffline(seat)
+                    toast("${seat + 1}号位玩家掉线超过10秒，由AI临时接管")
+                    gameSurfaceView.refresh()
+                }
+            }
+
+            override fun onSeatLeft(seat: Int) {
+                if (onlineController.role != OnlineController.Role.HOST) return
+                if (onlineRoundActive) {
+                    gameEngine.onSeatOffline(seat)
+                    toast("${seat + 1}号位玩家已离开，由AI接管")
+                    gameSurfaceView.refresh()
+                }
+            }
+
+            override fun onSeatRejoined(seat: Int) {
+                if (onlineController.role != OnlineController.Role.HOST) return
+                if (onlineRoundActive) {
+                    gameEngine.onSeatOnline(seat)
+                    val phase = gameEngine.stateMachine.phase
+                    when (phase) {
+                        GamePhase.DEALING -> {
+                            // 发牌展示阶段：重发开局消息，让重连客户端重新走发牌/首位叫分流程，
+                            // 期间主机产生的叫分等事件由客户端队列缓存后按序应用
+                            onlineController.hostSendToSeat(seat, GameSync.buildGameStart(gameEngine, onlineRoundId))
+                        }
+                        GamePhase.BIDDING, GamePhase.PLAYING,
+                        GamePhase.SETTLING, GamePhase.GAME_OVER -> {
+                            val snap = GameSync.buildSnapshot(
+                                gameEngine, onlineRoundId, onlineHostLastWinner, onlineHostLastLandlordWin)
+                            onlineController.hostSendToSeat(seat, snap)
+                        }
+                        else -> {}
+                    }
+                }
+                toast("${seat + 1}号位玩家已重连")
+                gameSurfaceView.refresh()
+            }
+
+            override fun onRoomClosed(reason: String) {
+                toast(reason)
+                cleanupClientState()
+                gameSurfaceView.showOnlineScreen(GameSurfaceView.OnlineScreen.CHOOSE)
+                updateJoinInputOverlay()
+            }
+
+            override fun onError(message: String) {
+                toast(message)
+            }
+        }
+    }
+
+    private fun setupOnlineCallbacks() {
+        gameSurfaceView.onOnlineCreateRoom = { startHostRoom() }
+        gameSurfaceView.onOnlineJoinEntered = {
+            latestLobby = LobbyState(connected = false, statusText = "")
+            gameSurfaceView.setOnlineLobby(latestLobby)
+            updateJoinInputOverlay()
+        }
+        gameSurfaceView.onOnlineExitRequested = { exitOnline() }
+        gameSurfaceView.onOnlineConnectRequested = { onlineConnectFromInput() }
+        gameSurfaceView.onOnlineDisconnectRequested = { onlineDisconnect() }
+        gameSurfaceView.onOnlineSeatClicked = { seat ->
+            if (onlineController.role == OnlineController.Role.CLIENT && latestLobby.connected) {
+                if (latestLobby.started) {
+                    toast("游戏已开始，请等待本局结束")
+                } else {
+                    onlineController.clientToggleSeat(seat)
+                }
+            }
+        }
+        gameSurfaceView.onOnlineStartRequested = {
+            if (onlineController.role == OnlineController.Role.HOST) {
+                val canStart = latestLobby.seats.any { it.seat in 1..2 && it.isHuman && it.online }
+                if (canStart) hostStartNewRound() else toast("至少需要 1 名玩家加入房间后才能开始")
+            }
+        }
+        gameSurfaceView.onOnlineProfileEditName = { showEditNameDialog() }
+        gameSurfaceView.onOnlineProfilePickAvatar = { avatarPickerLauncher.launch("image/*") }
+        gameSurfaceView.onOnlineShareRequested = { ipv6 -> shareHostAddress(ipv6) }
+        gameSurfaceView.onOnlineRematchRequested = {
+            when (onlineController.role) {
+                OnlineController.Role.HOST -> hostStartNewRound()
+                OnlineController.Role.CLIENT -> {
+                    onlineController.clientSendRematchRequest()
+                    gameSurfaceView.setOnlineStatus("已请求再来一局，等待房主开始")
+                    toast("已请求再来一局")
+                }
+                else -> {}
+            }
+        }
+        gameSurfaceView.onOnlineUiChanged = {
+            updateJoinInputOverlay()
+            rootContainer?.post { updateJoinInputOverlay() }
+        }
+    }
+
+    // ==================== 应用内更新 ====================
+
+    private fun setupUpdateCallbacks() {
+        gameSurfaceView.onCheckUpdateRequested = { checkForUpdates(manual = true) }
+        gameSurfaceView.onUpdateCancelCheck = { cancelUpdateCheck() }
+        gameSurfaceView.onUpdateDownloadRequested = {
+            currentUpdateRelease?.let { startUpdateDownload(it) }
+        }
+        gameSurfaceView.onUpdateBackgroundRequested = {
+            val release = currentUpdateRelease
+            if (release != null && gameSurfaceView.updateDialogPhase() == UpdatePhase.DOWNLOADING) {
+                backgroundDownloadRelease = release
+                pendingInstallAfterPermission = false
+                gameSurfaceView.setUpdateState(null)
+                toast("已转入后台下载，完成后可在主界面或下次启动时安装")
+            }
+        }
+        gameSurfaceView.onUpdateSkipRequested = { version ->
+            updateManager.skipVersion(version)
+            if (backgroundDownloadRelease?.versionName == version) {
+                updateDownloadSeq++
+                backgroundDownloadRelease = null
+                updateManager.cancelDownload()
+            }
+            pendingUpdateRelease = null
+            currentUpdateRelease = readyUpdateRelease
+            downloadedApkFile = readyUpdateRelease?.let { updateManager.readyApkFile() }?.takeIf { it.exists() }
+            pendingInstallAfterPermission = false
+            gameSurfaceView.setUpdateState(null)
+            toast("已跳过版本 v$version，本版本不再自动提示")
+        }
+        gameSurfaceView.onUpdateLaterRequested = {
+            pendingInstallAfterPermission = false
+            gameSurfaceView.setUpdateState(null)
+        }
+        gameSurfaceView.onUpdateCancelDownload = {
+            val release = currentUpdateRelease
+            val phase = gameSurfaceView.updateDialogPhase()
+            updateDownloadSeq++
+            backgroundDownloadRelease = null
+            updateManager.cancelDownload()
+            if (release != null && (phase == UpdatePhase.DOWNLOADING || phase == UpdatePhase.VERIFYING)) {
+                // 立即回到可重新下载状态，避免等待底层连接断开
+                gameSurfaceView.setUpdateState(
+                    UpdateUiState(
+                        phase = UpdatePhase.AVAILABLE,
+                        currentVersion = BuildConfig.VERSION_NAME,
+                        release = release
+                    )
+                )
+            }
+        }
+        gameSurfaceView.onUpdateRetry = {
+            if (updateLastErrorFromDownload) {
+                val release = currentUpdateRelease
+                if (release != null) startUpdateDownload(release) else checkForUpdates(manual = true)
+            } else {
+                checkForUpdates(manual = true)
+            }
+        }
+        gameSurfaceView.onUpdateInstallNow = {
+            val file = downloadedApkFile
+            if (file != null && file.exists()) {
+                tryInstallDownloaded(file)
+            } else {
+                currentUpdateRelease?.let { startUpdateDownload(it) } ?: checkForUpdates(manual = true)
+            }
+        }
+        gameSurfaceView.onUpdateRequestPermission = {
+            val file = downloadedApkFile
+            if (file != null && file.exists()) {
+                if (updateManager.needsInstallPermission()) {
+                    pendingInstallAfterPermission = true
+                    if (!updateManager.openInstallPermissionSettings()) {
+                        pendingInstallAfterPermission = false
+                        toast("无法打开系统授权页面，请手动允许安装未知应用")
+                    }
+                } else {
+                    pendingInstallAfterPermission = false
+                    tryInstallDownloaded(file)
+                }
+            }
+        }
+        gameSurfaceView.onUpdateDismiss = {
+            pendingInstallAfterPermission = false
+            gameSurfaceView.setUpdateState(null)
+            if (readyPromptPending) maybeShowPendingUpdate()
+        }
+        gameSurfaceView.onMainMenuEntered = {
+            maybeShowPendingUpdate()
+        }
+    }
+
+    private fun isMainMenuReady(): Boolean =
+        gameEngine.stateMachine.phase == GamePhase.MENU && !gameSurfaceView.isOnlineScreenActive()
+
+    /** 手动/自动检查更新；自动检查静默处理失败与最新，手动检查展示结果弹窗 */
+    private fun checkForUpdates(manual: Boolean) {
+        if (manual) {
+            manualUpdateCheckRequested = true
+            updateLastErrorFromDownload = false
+            gameSurfaceView.setUpdateState(
+                UpdateUiState(UpdatePhase.CHECKING, BuildConfig.VERSION_NAME)
+            )
+        }
+        if (updateCheckRunning) return
+        updateCheckRunning = true
+        val seq = ++updateCheckSeq
+        updateManager.checkForUpdate { result ->
+            if (seq != updateCheckSeq) return@checkForUpdate
+            updateCheckRunning = false
+            val isManual = manualUpdateCheckRequested
+            manualUpdateCheckRequested = false
+            handleUpdateCheckResult(result, isManual)
+        }
+    }
+
+    /** 取消检查更新：UI 立即关闭，后台请求中断，迟到的回调由序号校验丢弃 */
+    private fun cancelUpdateCheck() {
+        updateCheckSeq++
+        updateManager.cancelCheck()
+        updateCheckRunning = false
+        manualUpdateCheckRequested = false
+        pendingInstallAfterPermission = false
+        gameSurfaceView.setUpdateState(null)
+        if (readyPromptPending) maybeShowPendingUpdate()
+    }
+
+    private fun handleUpdateCheckResult(result: UpdateCheckResult, manual: Boolean) {
+        when (result) {
+            UpdateCheckResult.Cancelled -> {}
+            is UpdateCheckResult.Failed -> {
+                if (manual) {
+                    updateLastErrorFromDownload = false
+                    gameSurfaceView.setUpdateState(
+                        UpdateUiState(
+                            phase = UpdatePhase.ERROR,
+                            currentVersion = BuildConfig.VERSION_NAME,
+                            message = result.message,
+                            canRetry = true
+                        )
+                    )
+                }
+            }
+            is UpdateCheckResult.UpToDate -> {
+                if (manual) {
+                    gameSurfaceView.setUpdateState(
+                        UpdateUiState(UpdatePhase.UP_TO_DATE, BuildConfig.VERSION_NAME)
+                    )
+                }
+            }
+            is UpdateCheckResult.Available -> {
+                val release = result.release
+                if (!manual && updateManager.isVersionSkipped(release.versionName)) return
+                // 已有已校验安装包：同版本只由启动恢复/返回主界面/手动检查负责展示，
+                // 自动检测不得在用户点过“稍后”后立即把弹窗重新弹出来
+                val ready = readyUpdateRelease
+                if (ready != null) {
+                    if (ready.versionName == release.versionName) {
+                        val file = updateManager.readyApkFile()
+                        if (file.exists()) {
+                            if (manual) {
+                                if (isMainMenuReady()) showReadyUpdate(release, file)
+                                else pendingUpdateRelease = release
+                            }
+                            return
+                        }
+                        // 持久化安装包已丢失，清理残留后再按普通可用版本处理
+                        readyUpdateRelease = null
+                        downloadedApkFile = null
+                        readyPromptPending = false
+                        updateManager.clearReadyUpdate()
+                    } else if (!manual) {
+                        // 自动检测不覆盖已下载更新包的安装提示
+                        return
+                    }
+                }
+                if (isMainMenuReady()) {
+                    showUpdateAvailable(release)
+                } else {
+                    pendingUpdateRelease = release
+                }
+            }
+        }
+    }
+
+    private fun showUpdateAvailable(release: UpdateRelease) {
+        currentUpdateRelease = release
+        updateLastErrorFromDownload = false
+        pendingInstallAfterPermission = false
+        downloadedApkFile = null
+        gameSurfaceView.setUpdateState(
+            UpdateUiState(
+                phase = UpdatePhase.AVAILABLE,
+                currentVersion = BuildConfig.VERSION_NAME,
+                release = release
+            )
+        )
+    }
+
+    /** 展示已下载并校验通过的更新包（后台下载完成/重启恢复/返回主界面时） */
+    private fun showReadyUpdate(release: UpdateRelease, file: File = updateManager.readyApkFile()) {
+        readyUpdateRelease = release
+        readyPromptPending = false
+        currentUpdateRelease = release
+        downloadedApkFile = file
+        updateLastErrorFromDownload = false
+        pendingInstallAfterPermission = false
+        gameSurfaceView.setUpdateState(
+            UpdateUiState(
+                phase = UpdatePhase.READY,
+                currentVersion = BuildConfig.VERSION_NAME,
+                release = release
+            )
+        )
+    }
+
+    /** 对局/联机中检测到的新版本或后台下载完成的更新包，延后到返回主界面时再弹出 */
+    private fun maybeShowPendingUpdate() {
+        if (!isMainMenuReady()) return
+        if (gameSurfaceView.updateDialogPhase() != null) return
+        val ready = readyUpdateRelease
+        if (ready != null) {
+            val file = updateManager.readyApkFile()
+            if (file.exists()) {
+                showReadyUpdate(ready, file)
+                return
+            }
+            readyUpdateRelease = null
+            readyPromptPending = false
+            downloadedApkFile = null
+            if (currentUpdateRelease?.versionName == ready.versionName) {
+                currentUpdateRelease = null
+            }
+            updateManager.clearReadyUpdate()
+        }
+        val release = pendingUpdateRelease ?: return
+        pendingUpdateRelease = null
+        if (updateManager.isVersionSkipped(release.versionName)) return
+        showUpdateAvailable(release)
+    }
+
+    private fun updateDownloadUiActive(release: UpdateRelease): Boolean {
+        if (currentUpdateRelease?.versionName != release.versionName) return false
+        val phase = gameSurfaceView.updateDialogPhase()
+        return phase == UpdatePhase.DOWNLOADING || phase == UpdatePhase.VERIFYING
+    }
+
+    private fun startUpdateDownload(release: UpdateRelease) {
+        val phase = gameSurfaceView.updateDialogPhase()
+        if (phase == UpdatePhase.DOWNLOADING || phase == UpdatePhase.VERIFYING) return
+        val seq = ++updateDownloadSeq
+        backgroundDownloadRelease = null
+        currentUpdateRelease = release
+        downloadedApkFile = null
+        pendingInstallAfterPermission = false
+        updateLastErrorFromDownload = false
+
+        gameSurfaceView.setUpdateState(
+            UpdateUiState(
+                phase = UpdatePhase.DOWNLOADING,
+                currentVersion = BuildConfig.VERSION_NAME,
+                release = release,
+                progress = 0f,
+                totalBytes = release.sizeBytes
+            )
+        )
+        updateManager.downloadAndVerify(
+            release = release,
+            onProgress = { downloaded, total ->
+                if (seq == updateDownloadSeq && updateDownloadUiActive(release)) {
+                    val totalUse = if (total > 0L) total else release.sizeBytes
+                    val progress = if (totalUse > 0L) {
+                        (downloaded.toFloat() / totalUse.toFloat()).coerceIn(0f, 1f)
+                    } else -1f
+                    gameSurfaceView.setUpdateState(
+                        UpdateUiState(
+                            phase = UpdatePhase.DOWNLOADING,
+                            currentVersion = BuildConfig.VERSION_NAME,
+                            release = release,
+                            progress = progress,
+                            downloadedBytes = downloaded,
+                            totalBytes = totalUse
+                        )
+                    )
+                }
+            },
+            onVerifying = {
+                if (seq == updateDownloadSeq && updateDownloadUiActive(release)) {
+                    gameSurfaceView.setUpdateState(
+                        UpdateUiState(
+                            phase = UpdatePhase.VERIFYING,
+                            currentVersion = BuildConfig.VERSION_NAME,
+                            release = release
+                        )
+                    )
+                }
+            },
+            onResult = { result ->
+                if (seq != updateDownloadSeq) return@downloadAndVerify
+                when (result) {
+                    is UpdateDownloadResult.Success -> {
+                        updateLastErrorFromDownload = false
+                        readyUpdateRelease = release
+                        val wasBackground = backgroundDownloadRelease?.versionName == release.versionName
+                        backgroundDownloadRelease = null
+                        if (wasBackground) {
+                            // 后台下载完成：仅持久化并保留安装包，不自动拉起安装器；
+                            // 若此刻正在主界面则弹出可安装提示，否则等返回主界面或下次启动时提示
+                            val dialogPhase = gameSurfaceView.updateDialogPhase()
+                            val sameReleaseDialog = dialogPhase == UpdatePhase.AVAILABLE &&
+                                currentUpdateRelease?.versionName == release.versionName
+                            toast("后台下载完成，更新包已校验通过")
+                            if (isMainMenuReady() && (dialogPhase == null || sameReleaseDialog)) {
+                                showReadyUpdate(release, result.apkFile)
+                            } else {
+                                readyPromptPending = true
+                            }
+                        } else {
+                            readyPromptPending = false
+                            downloadedApkFile = result.apkFile
+                            currentUpdateRelease = release
+                            if (updateDownloadUiActive(release) ||
+                                gameSurfaceView.updateDialogPhase() == UpdatePhase.AVAILABLE
+                            ) {
+                                // 前台下载完成：保持原行为，立即调起安装流程
+                                tryInstallDownloaded(result.apkFile)
+                            } else if (isMainMenuReady() && gameSurfaceView.updateDialogPhase() == null) {
+                                // 弹窗已关闭但下载仍在继续：按后台完成处理，暂不拉起安装器
+                                showReadyUpdate(release, result.apkFile)
+                            }
+                        }
+                    }
+                    is UpdateDownloadResult.Cancelled -> {
+                        updateLastErrorFromDownload = false
+                        if (backgroundDownloadRelease?.versionName == release.versionName) {
+                            backgroundDownloadRelease = null
+                        }
+                        if (gameSurfaceView.updateDialogPhase() == UpdatePhase.DOWNLOADING ||
+                            gameSurfaceView.updateDialogPhase() == UpdatePhase.VERIFYING
+                        ) {
+                            gameSurfaceView.setUpdateState(
+                                UpdateUiState(
+                                    phase = UpdatePhase.AVAILABLE,
+                                    currentVersion = BuildConfig.VERSION_NAME,
+                                    release = release
+                                )
+                            )
+                        }
+                    }
+                    is UpdateDownloadResult.Failed -> {
+                        val wasBackground = backgroundDownloadRelease?.versionName == release.versionName
+                        if (wasBackground) backgroundDownloadRelease = null
+                        updateLastErrorFromDownload = true
+                        if (wasBackground) {
+                            toast("后台下载失败：${result.message}")
+                        } else if (gameSurfaceView.updateDialogPhase() == UpdatePhase.DOWNLOADING ||
+                            gameSurfaceView.updateDialogPhase() == UpdatePhase.VERIFYING
+                        ) {
+                            gameSurfaceView.setUpdateState(
+                                UpdateUiState(
+                                    phase = UpdatePhase.ERROR,
+                                    currentVersion = BuildConfig.VERSION_NAME,
+                                    release = release,
+                                    message = result.message,
+                                    canRetry = true
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    private fun tryInstallDownloaded(file: File) {
+        val release = currentUpdateRelease
+        if (!file.exists()) {
+            gameSurfaceView.setUpdateState(
+                UpdateUiState(
+                    phase = UpdatePhase.ERROR,
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    release = release,
+                    message = "安装包已失效，请重新下载",
+                    canRetry = false
+                )
+            )
+            return
+        }
+        if (updateManager.needsInstallPermission()) {
+            pendingInstallAfterPermission = true
+            gameSurfaceView.setUpdateState(
+                UpdateUiState(
+                    phase = UpdatePhase.NEED_PERMISSION,
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    release = release
+                )
+            )
+            return
+        }
+        pendingInstallAfterPermission = false
+        gameSurfaceView.setUpdateState(
+            UpdateUiState(
+                phase = UpdatePhase.READY,
+                currentVersion = BuildConfig.VERSION_NAME,
+                release = release
+            )
+        )
+        if (!updateManager.installApk(file)) {
+            gameSurfaceView.setUpdateState(
+                UpdateUiState(
+                    phase = UpdatePhase.ERROR,
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    release = release,
+                    message = "无法调起系统安装器，请稍后重试",
+                    canRetry = false
+                )
+            )
+        }
+    }
+
+    private fun updateJoinInputOverlay() {
+        val et = joinInput ?: return
+        val show = ::gameSurfaceView.isInitialized && gameSurfaceView.isJoinInputVisible()
+        if (!show) {
+            if (et.visibility != View.GONE) {
+                hideJoinKeyboard()
+                et.visibility = View.GONE
+            }
+            return
+        }
+        val rect = gameSurfaceView.getJoinInputRect()
+        if (rect.width() <= 1f || rect.height() <= 1f) {
+            et.visibility = View.GONE
+            return
+        }
+        val lp = et.layoutParams as FrameLayout.LayoutParams
+        // 内边距与字号跟随绘制坐标同尺度（px），保证不同分辨率/字体缩放下输入框文字不溢出
+        val padLeft = gameSurfaceView.getJoinInputPadPx().toInt()
+        val textPx = gameSurfaceView.getJoinInputTextPx()
+        lp.width = rect.width().toInt()
+        lp.height = rect.height().toInt()
+        lp.leftMargin = rect.left.toInt()
+        lp.topMargin = rect.top.toInt()
+        et.setPadding(padLeft, 0, padLeft, 0)
+        if (textPx > 0f) et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, textPx)
+        et.layoutParams = lp
+        if (et.visibility != View.VISIBLE) {
+            et.visibility = View.VISIBLE
+            et.bringToFront()
+        }
+    }
+
+    private fun hideJoinKeyboard() {
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(joinInput?.windowToken, 0)
+            joinInput?.clearFocus()
+        } catch (_: Throwable) {}
+    }
+
+    private fun onlineConnectFromInput() {
+        val text = joinInput?.text?.toString()?.trim().orEmpty()
+        val parsed = OnlineController.parseAddress(text)
+        if (parsed == null) {
+            toast("地址格式无效，示例：192.168.1.5:28888 或 [IPv6]:28888")
+            return
+        }
+        hideJoinKeyboard()
+        clientSelfSeat = -1
+        pendingClientEvents.clear()
+        clientRemoteReady = false
+        clientFlushingEvents = false
+        clientSettledRoundId = -1
+        clientRoundId = 0
+        latestLobby = LobbyState(connected = false, statusText = "正在连接...")
+        gameSurfaceView.setOnlineLobby(latestLobby)
+        gameSurfaceView.setOnlineStatus("正在连接 ${parsed.first}:${parsed.second} ...")
+        gameEngine.onlineRole = OnlineRole.CLIENT
+        gameEngine.onlineActions = clientActionSender
+        onlineController.connectClient(parsed.first, parsed.second, profileStore.name, profileStore.avatarBase64())
+        updateJoinInputOverlay()
+    }
+
+    private fun onlineDisconnect() {
+        onlineController.disconnectClient()
+        gameEngine.onlineRole = OnlineRole.NONE
+        gameEngine.onlineActions = null
+        clientSelfSeat = -1
+        onlineInGame = false
+        onlineRoundActive = false
+        pendingClientEvents.clear()
+        clientRemoteReady = false
+        clientFlushingEvents = false
+        clientSettledRoundId = -1
+        clientRoundId = 0
+        gameSurfaceView.cancelPendingRoundFlow()
+        if (gameEngine.stateMachine.phase != GamePhase.MENU) gameEngine.returnToMenu()
+        gameSurfaceView.setOnlineGameActive(false)
+        latestLobby = LobbyState(connected = false, statusText = "已断开连接")
+        gameSurfaceView.setOnlineLobby(latestLobby)
+        gameSurfaceView.setOnlineStatus("已断开连接")
+        hideJoinKeyboard()
+        updateJoinInputOverlay()
+    }
+
+    private fun cleanupClientState() {
+        val wasClient = onlineController.role == OnlineController.Role.CLIENT
+        if (wasClient) onlineController.disconnectClient()
+        gameEngine.onlineRole = OnlineRole.NONE
+        gameEngine.onlineActions = null
+        onlineInGame = false
+        onlineRoundActive = false
+        clientSelfSeat = -1
+        pendingClientEvents.clear()
+        clientRemoteReady = false
+        clientFlushingEvents = false
+        clientSettledRoundId = -1
+        clientRoundId = 0
+        latestLobby = LobbyState()
+        latestHostStats = emptyList()
+        gameSurfaceView.cancelPendingRoundFlow()
+        gameSurfaceView.setOnlineLobby(latestLobby)
+        gameSurfaceView.setOnlineGameActive(false)
+        gameSurfaceView.setOnlineStatus("")
+        if (gameEngine.stateMachine.phase != GamePhase.MENU) gameEngine.returnToMenu()
+        hideJoinKeyboard()
+        updateJoinInputOverlay()
+    }
+
+    private fun exitOnline() {
+        val wasHost = onlineController.role == OnlineController.Role.HOST
+        if (wasHost) {
+            onlineController.shutdown()
+        } else if (onlineController.role == OnlineController.Role.CLIENT) {
+            onlineController.disconnectClient()
+        } else {
+            onlineController.shutdown()
+        }
+        gameEngine.onlineRole = OnlineRole.NONE
+        gameEngine.onlineActions = null
+        onlineInGame = false
+        onlineRoundActive = false
+        clientSelfSeat = -1
+        pendingClientEvents.clear()
+        clientRemoteReady = false
+        clientFlushingEvents = false
+        clientSettledRoundId = -1
+        clientRoundId = 0
+        onlineRoundId = 0
+        latestLobby = LobbyState()
+        latestHostStats = emptyList()
+        gameSurfaceView.setOnlineNetStats(emptyList())
+        gameSurfaceView.cancelPendingRoundFlow()
+        gameSurfaceView.setOnlineLobby(latestLobby)
+        gameSurfaceView.setOnlineGameActive(false)
+        if (gameEngine.stateMachine.phase != GamePhase.MENU) gameEngine.returnToMenu()
+        hideJoinKeyboard()
+        updateJoinInputOverlay()
+    }
+
+    private fun startHostRoom() {
+        onlineInGame = false
+        onlineRoundActive = false
+        onlineRoundId = 0
+        clientSelfSeat = 0
+        pendingClientEvents.clear()
+        clientRemoteReady = false
+        clientFlushingEvents = false
+        clientSettledRoundId = -1
+        clientRoundId = 0
+        latestHostStats = emptyList()
+        gameSurfaceView.setOnlineNetStats(emptyList())
+        gameSurfaceView.cancelPendingRoundFlow()
+        gameEngine.onlineRole = OnlineRole.HOST
+        gameEngine.onlineActions = null
+        gameEngine.aiDifficulty = Difficulty.MASTER
+        gameEngine.masterDeadlineMs = masterThinkSeconds * 1000L
+        latestLobby = LobbyState(connected = true, selfSeat = 0, statusText = "正在创建房间...")
+        gameSurfaceView.setOnlineLobby(latestLobby)
+        gameSurfaceView.setOnlineStatus("正在创建房间...")
+        onlineController.startHost(profileStore.name, profileStore.avatarBase64())
+        updateJoinInputOverlay()
+    }
+
+    private fun hostStartNewRound() {
+        if (onlineController.role != OnlineController.Role.HOST) return
+        val phase = gameEngine.stateMachine.phase
+        if (phase != GamePhase.MENU && phase != GamePhase.GAME_OVER && phase != GamePhase.SETTLING) {
+            // 防止开始按钮双击 / 客户端重复请求导致同一局重开两次
+            return
+        }
+        val seats = latestLobby.seats
+        val canStart = seats.any { it.seat in 1..2 && it.isHuman && it.online }
+        if (!canStart) {
+            toast("至少需要 1 名在线玩家加入房间后才能开始")
+            return
+        }
+        for (i in 0..2) {
+            val p = gameEngine.players[i]
+            val s = seats.firstOrNull { it.seat == i }
+            p.name = when (i) {
+                0 -> profileStore.name
+                else -> s?.name?.ifBlank { if (i == 1) "电脑A" else "电脑B" }
+                    ?: (if (i == 1) "电脑A" else "电脑B")
+            }
+            p.isHuman = if (i == 0) true else (s?.isHuman ?: false)
+            p.offline = if (i == 0) false else (p.isHuman && (s?.aiTakeover ?: false))
+        }
+        gameEngine.onlineRole = OnlineRole.HOST
+        gameEngine.aiDifficulty = Difficulty.MASTER
+        gameEngine.masterDeadlineMs = masterThinkSeconds * 1000L
+        onlineInGame = true
+        onlineRoundActive = true
+        updateOnlineGameAvatars()
+        gameSurfaceView.prepareNewRoundUi()
+        gameSurfaceView.setOnlineGameActive(true)
+        gameSurfaceView.setOnlineGameOverlay(true, onlineAvatarsByView, rotateStatsToView(latestHostStats))
+        onlineController.hostMarkStarted(true)
+        gameSurfaceView.refresh()
+        gameEngine.startNewGame()
+    }
+
+    private fun syncProfileToOnline() {
+        when (onlineController.role) {
+            OnlineController.Role.HOST -> {
+                onlineController.hostUpdateProfile(profileStore.name, profileStore.avatarBase64())
+                if (onlineInGame && gameEngine.players.isNotEmpty()) {
+                    gameEngine.players[0].name = profileStore.name
+                }
+            }
+            OnlineController.Role.CLIENT -> {
+                onlineController.clientUpdateProfile(profileStore.name, profileStore.avatarBase64())
+            }
+            else -> {}
+        }
+        updateOnlineGameAvatars()
+        if (onlineInGame) {
+            gameSurfaceView.setOnlineGameOverlay(true, onlineAvatarsByView, rotateStatsToView(latestHostStats))
+        }
+    }
+
+    private fun showEditNameDialog() {
+        val input = EditText(this).apply {
+            setText(profileStore.name)
+            hint = "请输入昵称（最多16字）"
+            isSingleLine = true
+            setSelection(text.length)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("修改名字")
+            .setView(input)
+            .setPositiveButton("确定") { _, _ ->
+                val n = input.text.toString().trim().take(16)
+                if (n.isNotEmpty()) {
+                    profileStore.saveName(n)
+                    gameSurfaceView.setLocalProfile(profileStore.name, profileStore.getAvatar())
+                    syncProfileToOnline()
+                    toast("名字已更新")
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun shareHostAddress(ipv6: Boolean) {
+        val line = onlineController.hostAddressLine(ipv6)
+        if (line.isEmpty()) {
+            toast("地址尚未就绪")
+            return
+        }
+        val room = latestLobby.roomId
+        // 地址单独放在第一行、与提示文案之间空一行且不带任何前缀，
+        // 对方收到后长按/双击即可整行选中复制，不会带上前后的提示文字
+        val text = buildString {
+            append(line)
+            append("\n\n")
+            append("斗地主联机房间邀请")
+            if (room.isNotEmpty()) append("（房间号: $room）")
+            append("\n")
+            append("复制上方地址，打开游戏 → 联机 → 加入房间，粘贴即可连接。")
+        }
+        try {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            startActivity(Intent.createChooser(send, "分享房间地址"))
+        } catch (_: Throwable) {
+            toast("无法调起分享")
+        }
+    }
+
+    private fun effectiveClientSeat(): Int {
+        return if (latestLobby.selfSeat in 0..2) latestLobby.selfSeat else clientSelfSeat.coerceAtLeast(0)
+    }
+
+    private fun rotateStatsToView(stats: List<SeatNetStat>): Array<SeatNetStat> {
+        val self = if (onlineController.role == OnlineController.Role.CLIENT) effectiveClientSeat() else 0
+        return Array(3) { view ->
+            val hostSeat = (view + self) % 3
+            stats.firstOrNull { it.seat == hostSeat }
+                ?: SeatNetStat(hostSeat, -1, 100, false, !gameEngine.players[view].isHuman)
+        }
+    }
+
+    private fun updateOnlineGameAvatars() {
+        val seats = if (latestLobby.seats.size >= 3) latestLobby.seats else listOf(
+            SeatView(0, profileStore.name, "", true, true, false, true),
+            SeatView(1, "电脑A", "", false, true, false, false),
+            SeatView(2, "电脑B", "", false, true, false, false)
+        )
+        val self = if (onlineController.role == OnlineController.Role.CLIENT) effectiveClientSeat() else 0
+        for (v in 0..2) {
+            val hostSeat = (v + self) % 3
+            val b64 = seats.firstOrNull { it.seat == hostSeat }?.avatarB64 ?: ""
+            onlineAvatarsByView[v] = b64
+        }
+        if (onlineAvatarsByView[0].isNullOrEmpty()) {
+            onlineAvatarsByView[0] = profileStore.avatarBase64()
+        }
+    }
+
+    private fun mapClientSeat(hostSeat: Int): Int {
+        if (hostSeat !in 0..2) return hostSeat
+        val self = effectiveClientSeat()
+        return ((hostSeat - self) % 3 + 3) % 3
+    }
+
+    /** 大厅广播（头像/昵称变化、掉线状态等）同步到对局内信息（不重开局） */
+    private fun syncOnlineGameFromLobby() {
+        updateOnlineGameAvatars()
+        val seats = latestLobby.seats
+        if (seats.size >= 3) {
+            val self = if (onlineController.role == OnlineController.Role.CLIENT) effectiveClientSeat() else 0
+            for (v in 0..2) {
+                val hostSeat = (v + self) % 3
+                val s = seats.firstOrNull { it.seat == hostSeat } ?: continue
+                if (s.name.isNotBlank()) gameEngine.players[v].name = s.name
+            }
+        }
+        gameSurfaceView.setOnlineGameOverlay(true, onlineAvatarsByView, rotateStatsToView(latestHostStats))
+    }
+
+    private fun handleClientGameEvent(type: String, msg: JSONObject) {
+        if (onlineController.role != OnlineController.Role.CLIENT) return
+        when (type) {
+            "game_start" -> {
+                pendingClientEvents.clear()
+                clientRemoteReady = false
+                clientRoundId = msg.optInt("roundId", clientRoundId + 1)
+                applyClientGameStart(msg)
+            }
+            "snapshot" -> {
+                pendingClientEvents.clear()
+                applyClientSnapshot(msg)
+            }
+            else -> {
+                // 发牌动画 / 首位叫分弹窗尚未结束时到达的远端事件先入队，避免状态机尚未进入 BIDDING 被覆盖
+                if (!clientRemoteReady || gameEngine.stateMachine.phase == GamePhase.DEALING) {
+                    pendingClientEvents.add(type to msg)
+                } else {
+                    applyClientGameEventNow(type, msg)
+                }
+            }
+        }
+    }
+
+    private fun flushPendingClientEvents() {
+        if (onlineController.role != OnlineController.Role.CLIENT) {
+            pendingClientEvents.clear()
+            return
+        }
+        clientFlushingEvents = true
+        try {
+            while (pendingClientEvents.isNotEmpty()) {
+                val (t, m) = pendingClientEvents.removeFirst()
+                applyClientGameEventNow(t, m)
+            }
+        } finally {
+            clientFlushingEvents = false
+        }
+    }
+
+    private fun applyClientGameStart(msg: JSONObject) {
+        val self = effectiveClientSeat()
+        val handsObj = msg.optJSONObject("hands")
+        val hands = List(3) { view ->
+            GameSync.decodeCards(handsObj?.optJSONArray(((view + self) % 3).toString()))
+        }
+        val bottom = GameSync.decodeCards(msg.optJSONArray("bottom"))
+        val names = arrayListOf("玩家1", "玩家2", "玩家3")
+        val humans = arrayListOf(false, false, false)
+        val offline = arrayListOf(false, false, false)
+        msg.optJSONArray("players")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val hostSeat = o.optInt("seat", i)
+                if (hostSeat in 0..2) {
+                    val view = mapClientSeat(hostSeat)
+                    names[view] = o.optString("name", names[view])
+                    humans[view] = o.optBoolean("human", false)
+                    offline[view] = o.optBoolean("offline", false)
+                }
+            }
+        }
+        val firstBidder = mapClientSeat(msg.optInt("firstBidder", 0))
+        onlineInGame = true
+        onlineRoundActive = true
+        onlineHostLastWinner = -1
+        onlineHostLastLandlordWin = false
+        gameEngine.onlineRole = OnlineRole.CLIENT
+        gameEngine.onlineActions = clientActionSender
+        gameEngine.aiDifficulty = Difficulty.MASTER
+        updateOnlineGameAvatars()
+        gameSurfaceView.prepareNewRoundUi()
+        gameSurfaceView.setOnlineGameActive(true)
+        gameSurfaceView.setOnlineGameOverlay(true, onlineAvatarsByView, rotateStatsToView(latestHostStats))
+        gameEngine.applyRemoteGameStart(firstBidder, hands, bottom, names, humans, offline)
+        gameSurfaceView.refresh()
+    }
+
+    private fun applyClientSnapshot(msg: JSONObject) {
+        val self = effectiveClientSeat()
+        val snap = GameSync.parseSnapshot(msg, self)
+        val rid = msg.optInt("roundId", clientRoundId)
+        if (rid > 0) clientRoundId = rid
+        onlineInGame = true
+        onlineRoundActive = true
+        gameEngine.onlineRole = OnlineRole.CLIENT
+        gameEngine.onlineActions = clientActionSender
+        gameEngine.aiDifficulty = Difficulty.MASTER
+        gameSurfaceView.cancelPendingRoundFlow()
+        gameSurfaceView.prepareNewRoundUi()
+        updateOnlineGameAvatars()
+        gameEngine.restoreFromSnapshot(snap)
+        if (snap.phase == GamePhase.DEALING) {
+            pendingClientEvents.clear()
+            clientRemoteReady = false
+            gameSurfaceView.setOnlineGameOverlay(true, onlineAvatarsByView, rotateStatsToView(latestHostStats))
+            beginRevealFlow()
+            gameSurfaceView.refresh()
+            return
+        }
+        clientRemoteReady = true
+        val lastCards = snap.lastPlayedCards
+        if (lastCards != null && snap.lastPlayedSeat in 0..2) {
+            gameSurfaceView.setTablePlayedCards(snap.lastPlayedSeat, lastCards)
+        }
+        gameSurfaceView.setOnlineGameOverlay(true, onlineAvatarsByView, rotateStatsToView(latestHostStats))
+        if (snap.phase == GamePhase.GAME_OVER || snap.phase == GamePhase.SETTLING) {
+            val roundId = if (rid > 0) rid else clientRoundId
+            val alreadySettled = roundId > 0 && clientSettledRoundId == roundId
+            if (!alreadySettled) {
+                if (roundId > 0) clientSettledRoundId = roundId
+                settleRoundStats(
+                    st = onlineStats,
+                    mode = Difficulty.MASTER,
+                    online = true,
+                    isHumanLandlord = snap.landlordIndex == 0,
+                    isLandlordWin = snap.landlordWin,
+                    baseScore = snap.currentBidScore,
+                    bombCount = snap.bombCount,
+                    landlordPlayCount = snap.landlordPlayCount,
+                    farmerPlayCount = snap.farmerPlayCount,
+                    updateStats = true,
+                    playSound = true
+                )
+            }
+        }
+        gameSurfaceView.refresh()
+    }
+
+    private fun applyClientGameEventNow(type: String, msg: JSONObject) {
+        when (type) {
+            "bid" -> {
+                gameEngine.applyRemoteBid(mapClientSeat(msg.optInt("seat", -1)), msg.optInt("score", 0))
+            }
+            "landlord" -> {
+                val seat = mapClientSeat(msg.optInt("seat", -1))
+                val bottom = GameSync.decodeCards(msg.optJSONArray("bottom"))
+                val score = msg.optInt("score", 0)
+                gameEngine.applyRemoteLandlord(seat, bottom, score)
+            }
+            "playing" -> {
+                val seat = mapClientSeat(msg.optInt("seat", -1))
+                gameEngine.applyRemotePlaying(seat)
+            }
+            "play" -> {
+                val seat = mapClientSeat(msg.optInt("seat", -1))
+                val cards = GameSync.decodeCards(msg.optJSONArray("cards"))
+                gameEngine.applyRemotePlay(seat, cards)
+            }
+            "pass" -> {
+                gameEngine.applyRemotePass(mapClientSeat(msg.optInt("seat", -1)))
+            }
+            "gameover" -> {
+                if (msg.has("roundId")) {
+                    val rid = msg.optInt("roundId", 0)
+                    if (rid > 0) clientRoundId = rid
+                }
+                val winner = mapClientSeat(msg.optInt("winner", -1))
+                val llw = msg.optBoolean("landlordWin", false)
+                val handsObj = msg.optJSONObject("hands")
+                val hands = if (handsObj != null) {
+                    val self = effectiveClientSeat()
+                    List(3) { view ->
+                        GameSync.decodeCards(handsObj.optJSONArray(((view + self) % 3).toString()))
+                    }
+                } else null
+                gameEngine.applyRemoteGameOver(winner, llw, hands)
+                gameSurfaceView.refresh()
+            }
+        }
+    }
+
+    /** 发牌 3 秒逐张滑入 + 首位叫分提示 1 秒；客户端在提示关闭后开始应用主机远端事件 */
+    private fun beginRevealFlow() {
+        gameSurfaceView.startHandReveal {
+            val firstBidder = gameEngine.prepareFirstBidder()
+            val firstName = gameEngine.players[firstBidder].name
+            gameSurfaceView.showCenterPopup("${firstName}开始叫地主", 1000L) {
+                afterFirstBidderPopup(firstBidder)
+            }
+        }
+    }
+
+    /** 首位叫分提示框关闭：正式进入叫分；客户端此时开始按序消费主机的远端事件 */
+    private fun afterFirstBidderPopup(firstBidder: Int) {
+        gameEngine.beginBiddingAfterFirstBidderPopup(firstBidder)
+        if (onlineController.role == OnlineController.Role.CLIENT) {
+            clientRemoteReady = true
+            flushPendingClientEvents()
+        }
+    }
+
+    /** 结算落账 + 结算横幅（单机/联机共用；联机独立计入 onlineStats） */
+    private fun settleRoundStats(
+        st: GameStats,
+        mode: Difficulty,
+        online: Boolean,
+        isHumanLandlord: Boolean,
+        isLandlordWin: Boolean,
+        baseScore: Int,
+        bombCount: Int,
+        landlordPlayCount: Int,
+        farmerPlayCount: Int,
+        updateStats: Boolean = true,
+        playSound: Boolean = true
+    ) {
+        val isHumanWin = isHumanLandlord == isLandlordWin
+        var multiplier = 1L shl bombCount
+        // 春天：地主获胜且农民全程未出过牌；反春天：农民获胜且地主只出过首手
+        val isSpring = if (isLandlordWin) {
+            farmerPlayCount == 0
+        } else {
+            landlordPlayCount == 1
+        }
+        if (isSpring) multiplier *= 2
+        // 农民视角单份分数 = 底分 × 倍数
+        val unitScore = baseScore * multiplier
+        // 标准斗地主中地主输赢为农民的 2 倍；本项目以人类视角单人记账，故人类是地主时翻倍
+        val humanGain = if (isHumanLandlord) unitScore * 2 else unitScore
+        val springTag = if (isSpring) "（春天×2）" else ""
+
+        if (updateStats) {
+            if (isHumanWin) st.score += humanGain.toInt() else st.score -= humanGain.toInt()
+            st.games++
+            if (isHumanWin) st.wins++
+            if (isHumanLandlord) {
+                st.landlordGames++
+                if (isHumanWin) st.landlordWins++
+            } else {
+                st.farmerGames++
+                if (isHumanWin) st.farmerWins++
+            }
+            if (online) {
+                applyOnlineStatsToUi()
+            } else {
+                gameSurfaceView.setModeStats(mode, st.score, st.games, st.wins,
+                    st.landlordGames, st.landlordWins, st.farmerGames, st.farmerWins)
+                gameSurfaceView.setDisplayMode(mode)
+            }
+        }
+        if (playSound) {
+            if (isHumanWin) gameSurfaceView.playWinSound() else gameSurfaceView.playLoseSound()
+        }
+        gameSurfaceView.showSettlement(
+            isHumanWin,
+            scoreDelta = if (isHumanWin) humanGain.toInt() else -humanGain.toInt(),
+            multiplierText = "×$multiplier$springTag"
+        )
+        gameSurfaceView.refresh()
+        if (updateStats) saveStats()
+    }
+
     override fun onResume() {
         super.onResume()
+        // 从系统「允许安装未知应用」授权页返回：授权成功后自动继续拉起安装器
+        if (::updateManager.isInitialized && pendingInstallAfterPermission) {
+            val file = downloadedApkFile
+            if (file != null && file.exists() && !updateManager.needsInstallPermission()) {
+                pendingInstallAfterPermission = false
+                gameSurfaceView.setUpdateState(
+                    UpdateUiState(
+                        phase = UpdatePhase.READY,
+                        currentVersion = BuildConfig.VERSION_NAME,
+                        release = currentUpdateRelease
+                    )
+                )
+                if (!updateManager.installApk(file)) {
+                    gameSurfaceView.setUpdateState(
+                        UpdateUiState(
+                            phase = UpdatePhase.ERROR,
+                            currentVersion = BuildConfig.VERSION_NAME,
+                            release = currentUpdateRelease,
+                            message = "无法调起系统安装器，请稍后重试",
+                            canRetry = false
+                        )
+                    )
+                }
+            }
+        }
         // 如果游戏还没开始，启动新游戏
-        if (gameEngine.stateMachine.phase == com.doudizhu.game.state.GamePhase.DEALING
+        if (gameEngine.stateMachine.phase == GamePhase.DEALING
             && gameEngine.players[0].handCards.isEmpty()) {
             gameEngine.startNewGame()
         }
+        updateJoinInputOverlay()
     }
 
     // ===== GameEngineCallback 实现 =====
 
     override fun onDealingComplete() {
         runOnUiThread {
+            if (onlineController.role == OnlineController.Role.HOST) {
+                onlineRoundId++
+                onlineRoundActive = true
+                onlineHostLastWinner = -1
+                onlineHostLastLandlordWin = false
+                onlineController.hostBroadcastGameEvent(GameSync.buildGameStart(gameEngine, onlineRoundId))
+            }
             // 启动 3 秒手牌逐张滑入动画；动画结束后决定首位叫分玩家，先用与「xx成为地主」
             // 相同的中央提示框展示「xx开始叫地主」，保持 1s 关闭后再正式进入叫分流程。
             gameSurfaceView.startHandReveal {
                 val firstBidder = gameEngine.prepareFirstBidder()
                 val firstName = gameEngine.players[firstBidder].name
                 gameSurfaceView.showCenterPopup("${firstName}开始叫地主", 1000L) {
-                    gameEngine.beginBiddingAfterFirstBidderPopup(firstBidder)
+                    afterFirstBidderPopup(firstBidder)
                 }
             }
         }
@@ -463,6 +1850,13 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
 
     override fun onPlayerBid(playerIndex: Int, score: Int) {
         runOnUiThread {
+            if (onlineController.role == OnlineController.Role.HOST) {
+                onlineController.hostBroadcastGameEvent(JSONObject().apply {
+                    put("t", "bid")
+                    put("seat", playerIndex)
+                    put("score", score)
+                })
+            }
             // 某玩家叫分完毕：立即刷新展示——该电脑下方显示其叫分结果（叫X分/不叫），
             // 并保持到引擎暂停期结束、下一位行动为止
             publishBidDisplay()
@@ -481,6 +1875,18 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
 
     override fun onBiddingComplete(landlordIndex: Int, bottomCards: List<Card>) {
         runOnUiThread {
+            if (onlineController.role == OnlineController.Role.HOST) {
+                onlineController.hostBroadcastGameEvent(JSONObject().apply {
+                    put("t", "landlord")
+                    put("seat", landlordIndex)
+                    put("bottom", GameSync.encodeCards(bottomCards))
+                    put("score", gameEngine.stateMachine.currentBidScore)
+                })
+            }
+            if (onlineController.role == OnlineController.Role.CLIENT && clientFlushingEvents) {
+                // 追赶回放：主机可能已继续发出 playing，跳过 1.5s 弹窗避免遮挡后续出牌事件
+                return@runOnUiThread
+            }
             // 所有人叫分完成：屏幕中央弹出「xx成为地主」，保持 1.5s；
             // 弹窗关闭回调中清除所有电脑的叫分结果，然后引擎正式进入正常出牌阶段。
             val landlordName = gameEngine.players[landlordIndex].name
@@ -494,6 +1900,12 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
 
     override fun onBiddingProceed(landlordIndex: Int) {
         runOnUiThread {
+            if (onlineController.role == OnlineController.Role.HOST) {
+                onlineController.hostBroadcastGameEvent(JSONObject().apply {
+                    put("t", "playing")
+                    put("seat", landlordIndex)
+                })
+            }
             // 已进入出牌阶段：底牌在顶部中央翻面展示（drawBottomCards），刷新画面即可
             gameSurfaceView.refresh()
         }
@@ -507,6 +1919,13 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
 
     override fun onPlayerPlay(playerIndex: Int, cards: List<Card>, group: CardGroup) {
         runOnUiThread {
+            if (onlineController.role == OnlineController.Role.HOST) {
+                onlineController.hostBroadcastGameEvent(JSONObject().apply {
+                    put("t", "play")
+                    put("seat", playerIndex)
+                    put("cards", GameSync.encodeCards(cards))
+                })
+            }
             // 直接展示本手出牌：setTablePlayedCards 内部会捕获桌上正在展示的上一手牌作为退场动画，
             // 故此处不再预先 clearAllPlayedCards（否则退场动画失效）；结算时不清空，最后一手牌留在桌上
             gameSurfaceView.setTablePlayedCards(playerIndex, cards)
@@ -531,6 +1950,12 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
 
     override fun onPlayerPass(playerIndex: Int) {
         runOnUiThread {
+            if (onlineController.role == OnlineController.Role.HOST) {
+                onlineController.hostBroadcastGameEvent(JSONObject().apply {
+                    put("t", "pass")
+                    put("seat", playerIndex)
+                })
+            }
             // 在该玩家头像区展示「不出」气泡动画（不自动消退，由他人出牌/清桌时移除），
             // 原独立消息提示框不再重复显示
             gameSurfaceView.registerPassBubble(playerIndex)
@@ -540,6 +1965,32 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
 
     override fun onGameOver(winnerIndex: Int, isLandlordWin: Boolean) {
         runOnUiThread {
+            val online = gameEngine.onlineRole != OnlineRole.NONE || onlineInGame
+            if (online && onlineController.role == OnlineController.Role.HOST) {
+                onlineHostLastWinner = winnerIndex
+                onlineHostLastLandlordWin = isLandlordWin
+                val hands = JSONObject()
+                for (i in 0..2) {
+                    hands.put(i.toString(), GameSync.encodeCards(gameEngine.players[i].handCards.toList()))
+                }
+                onlineController.hostBroadcastGameEvent(JSONObject().apply {
+                    put("t", "gameover")
+                    put("roundId", onlineRoundId)
+                    put("winner", winnerIndex)
+                    put("landlordWin", isLandlordWin)
+                    put("hands", hands)
+                })
+            }
+            if (online && onlineController.role == OnlineController.Role.CLIENT) {
+                // 同一局号已由结算快照记过账（或结算事件先到）：不重复累计统计与横幅
+                val roundId = clientRoundId
+                if (roundId > 0 && clientSettledRoundId == roundId) return@runOnUiThread
+                if (roundId > 0) clientSettledRoundId = roundId
+            }
+            if (online && onlineController.role == OnlineController.Role.HOST) {
+                // 本局结束回到可调整座位状态（可重开或允许新玩家入座），离线/已离开的座位释放为 AI
+                onlineController.hostMarkStarted(false)
+            }
             val isHumanLandlord = gameEngine.stateMachine.landlordIndex == 0
             val isHumanWin = isHumanLandlord == isLandlordWin
 
@@ -562,9 +2013,9 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
             val humanGain = if (isHumanLandlord) unitScore * 2 else unitScore
             val springTag = if (isSpring) "（春天×2）" else ""
 
-            // 按本局 AI 难度归入对应模式的统计
+            // 按本局模式归入对应统计（联机独立统计）
             val mode = gameEngine.aiDifficulty
-            val st = stats[mode]!!
+            val st = if (online) onlineStats else stats[mode]!!
 
             if (isHumanWin) {
                 st.score += humanGain.toInt()
@@ -590,8 +2041,12 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
                 st.farmerGames++
                 if (isHumanWin) st.farmerWins++
             }
-            gameSurfaceView.setModeStats(mode, st.score, st.games, st.wins, st.landlordGames, st.landlordWins, st.farmerGames, st.farmerWins)
-            gameSurfaceView.setDisplayMode(mode)
+            if (online) {
+                applyOnlineStatsToUi()
+            } else {
+                gameSurfaceView.setModeStats(mode, st.score, st.games, st.wins, st.landlordGames, st.landlordWins, st.farmerGames, st.farmerWins)
+                gameSurfaceView.setDisplayMode(mode)
+            }
             gameSurfaceView.refresh()
             saveStats()
         }
@@ -607,6 +2062,61 @@ class MainActivity : AppCompatActivity(), GameEngineCallback {
         // 兜底保存：应用退到后台时持久化积分与胜率，避免异常退出丢数据
         saveStats()
         saveMasterStrategy()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (::gameSurfaceView.isInitialized && gameSurfaceView.isOnlineScreenActive()) {
+            // 联机对局进行中，全面屏侧滑/系统返回手势极易误触：
+            // 直接退出会掉线并解散/离开房间，这里拦截并提示改用房间内的退出入口；
+            // 对局已结束（结算展示）以及大厅/等待界面仍允许返回退出。
+            val phase = gameEngine.stateMachine.phase
+            val roundActive = onlineInGame && phase != GamePhase.MENU &&
+                phase != GamePhase.GAME_OVER && phase != GamePhase.SETTLING
+            if (roundActive) {
+                toast("对局进行中，左滑/返回不会退出房间")
+                return
+            }
+            // 联机界面/大厅按系统返回：优雅退出联机（关闭房间/离开房间）并回到主界面
+            exitOnline()
+            gameSurfaceView.exitOnlineToMenu()
+            maybeShowPendingUpdate()
+            return
+        }
+        // 更新弹窗显示期间按系统返回：关闭弹窗（下载中则取消下载），避免误退出应用
+        val updatePhase = if (::gameSurfaceView.isInitialized) {
+            gameSurfaceView.updateDialogPhase()
+        } else null
+        if (updatePhase != null) {
+            when (updatePhase) {
+                UpdatePhase.CHECKING -> {
+                    cancelUpdateCheck()
+                }
+                UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING -> {
+                    updateDownloadSeq++
+                    backgroundDownloadRelease = null
+                    updateManager.cancelDownload()
+                    pendingInstallAfterPermission = false
+                    gameSurfaceView.setUpdateState(null)
+                }
+                else -> {
+                    pendingInstallAfterPermission = false
+                    gameSurfaceView.setUpdateState(null)
+                }
+            }
+            if (readyPromptPending && gameSurfaceView.updateDialogPhase() == null) {
+                maybeShowPendingUpdate()
+            }
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        if (::onlineController.isInitialized) onlineController.shutdown()
+        if (::updateManager.isInitialized) updateManager.shutdown()
+        super.onDestroy()
     }
 
     override fun onRequestRefresh() {

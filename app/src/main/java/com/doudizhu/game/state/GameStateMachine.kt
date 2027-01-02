@@ -277,4 +277,52 @@ class GameStateMachine {
     fun mustPlay(): Boolean {
         return lastPlayedGroup == null || lastPlayedPlayerIndex == currentPlayerIndex
     }
+
+    /**
+     * 从完整快照恢复状态（联机客户端断线重连时使用，主机权威状态原样覆盖本地镜像）
+     */
+    fun restore(
+        phase: GamePhase,
+        currentPlayerIndex: Int,
+        currentMaxBid: Int,
+        maxBidPlayerIndex: Int,
+        bidRoundCount: Int,
+        biddingEndedByThreeBid: Boolean,
+        actedBidPlayers: Collection<Int>,
+        firstBidderIndex: Int,
+        lastPlayedGroup: com.doudizhu.game.model.CardGroup?,
+        lastPlayedPlayerIndex: Int,
+        passCount: Int,
+        bottomCards: List<com.doudizhu.game.model.Card>,
+        landlordIndex: Int,
+        playHistory: List<Pair<Int, List<com.doudizhu.game.model.Card>>>,
+        hasLandlord: Boolean,
+        currentBidScore: Int,
+        bombCount: Int,
+        landlordPlayCount: Int,
+        farmerPlayCount: Int
+    ) {
+        this.phase = phase
+        this.currentPlayerIndex = currentPlayerIndex
+        this.currentMaxBid = currentMaxBid
+        this.maxBidPlayerIndex = maxBidPlayerIndex
+        this.bidRoundCount = bidRoundCount
+        this.biddingEndedByThreeBid = biddingEndedByThreeBid
+        this.actedBidPlayers.clear()
+        this.actedBidPlayers.addAll(actedBidPlayers)
+        this.firstBidderIndex = firstBidderIndex
+        this.lastPlayedGroup = lastPlayedGroup
+        this.lastPlayedPlayerIndex = lastPlayedPlayerIndex
+        this.passCount = passCount
+        this.bottomCards.clear()
+        this.bottomCards.addAll(bottomCards)
+        this.landlordIndex = landlordIndex
+        this.playHistory.clear()
+        this.playHistory.addAll(playHistory)
+        this.hasLandlord = hasLandlord
+        this.currentBidScore = currentBidScore
+        this.bombCount = bombCount
+        this.landlordPlayCount = landlordPlayCount
+        this.farmerPlayCount = farmerPlayCount
+    }
 }
